@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 4.1)
 project(preset_sync_tests LANGUAGES CXX)
 enable_testing()
 find_package(Boost REQUIRED)

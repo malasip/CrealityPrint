@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 4.1)
 # project(CrealityPrint-native)
 
 add_subdirectory(build-utils)
@@ -249,6 +249,8 @@ if (NOT WIN32 AND NOT APPLE)
     set(SLIC3R_APP_CMD "${PROCESS_NAME}")
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/unix/BuildLinuxImage.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildLinuxImage.sh @ONLY)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/unix/BuildLinuxDeb.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildLinuxDeb.sh @ONLY)
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/unix/BuildLinuxRpm.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildLinuxRpm.sh @ONLY)
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/unix/BuildLinuxFlatpak.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildLinuxFlatpak.sh @ONLY)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/unix/BuildUosV25Deb.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildUosV25Deb.sh @ONLY)
 endif ()
 
@@ -428,6 +430,7 @@ target_link_libraries(${PROJECT_DLL} libslic3r_gui glad)
         target_link_libraries(${PROJECT_DLL} "-framework OpenGL")
     else ()
         target_link_libraries(${PROJECT_DLL} -ldl)
+        target_link_options(${PROJECT_DLL} PRIVATE -Wl,--exclude-libs,ALL)
     endif ()
     #if (WIN32)
     #    find_library(PSAPI_LIB NAMES Psapi)
@@ -557,10 +560,6 @@ else ()
             COMMAND ln -sf ${PROJECT_DLL} CrealityPrint-slicer
             WORKING_DIRECTORY "$<TARGET_FILE_DIR:CrealityPrint>"
             VERBATIM)
-    else ()
-        add_custom_command(TARGET ${PROJECT_DLL} POST_BUILD
-            WORKING_DIRECTORY "$<TARGET_FILE_DIR:${PROJECT_DLL}>"
-            VERBATIM)
     endif ()
     if (XCODE)
         # Because of Debug/Release/etc. configurations (similar to MSVC) the slic3r binary is located in an extra level
@@ -650,4 +649,16 @@ if(WIN32)
         $<$<NOT:$<CONFIG:Debug>>:${LIB_ASSIMP_RELEASE}>)
 else()
     target_link_libraries(data_directory_migrate PRIVATE ${LIB_ASSIMP})
+endif()
+
+if(ORCA_TOOLS)
+    target_sources(CrealityPrint_profile_validator PRIVATE ../tools/data_migration/nanosvg.cpp)
+    target_link_libraries(CrealityPrint_profile_validator ${CP_TPMS_Gradual} OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(CrealityPrint_profile_validator bcrypt
+            $<$<CONFIG:Debug>:${LIB_ASSIMP_DEBUG}>
+            $<$<NOT:$<CONFIG:Debug>>:${LIB_ASSIMP_RELEASE}>)
+    else()
+        target_link_libraries(CrealityPrint_profile_validator ${LIB_ASSIMP})
+    endif()
 endif()

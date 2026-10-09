@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 4.1)
 
 # Data compatibility epoch; independent of the application release version.
 set(CREALITYPRINT_DATA_VERSION "7.3" CACHE STRING "User data directory compatibility version")
@@ -717,7 +717,6 @@ foreach(po_file ${BBL_L10N_PO_FILES})
     add_custom_command(
         TARGET gettext_merge_po_with_pot PRE_BUILD
         COMMAND msgmerge -N -o ${po_file} ${po_file} "${BBL_L18N_DIR}/CrealityPrint.pot"
-        DEPENDS ${po_file}
     )
 endforeach()
 add_custom_target(gettext_po_to_mo
@@ -734,7 +733,6 @@ foreach(po_file ${BBL_L10N_PO_FILES})
         COMMAND ${CMAKE_COMMAND} -E make_directory "${L10N_DIR}/${po_dir}"
         COMMAND msgfmt ARGS --check-format -o ${mo_file} ${po_file}
         #COMMAND msgfmt ARGS --check-compatibility -o ${mo_file} ${po_file}
-        DEPENDS ${po_file}
     )
 endforeach()
 

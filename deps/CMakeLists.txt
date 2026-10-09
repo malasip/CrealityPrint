@@ -20,7 +20,7 @@
 # therefore, unfortunatelly, the installation cannot be copied/moved elsewhere without re-installing wxWidgets.
 #
 
-cmake_minimum_required(VERSION 3.2)
+cmake_minimum_required(VERSION 4.1)
 if (APPLE)
     if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
         if (CREALITYPRINT_APP_STORE)
@@ -132,6 +132,8 @@ if (NOT IS_CROSS_COMPILE OR NOT APPLE)
         ${_gen}
         CMAKE_ARGS
             -DCMAKE_INSTALL_PREFIX:STRING=${DESTDIR}
+            -DCMAKE_INSTALL_LIBDIR:STRING=lib
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
             -DCMAKE_MODULE_PATH:STRING=${PROJECT_SOURCE_DIR}/../cmake/modules
             -DCMAKE_PREFIX_PATH:STRING=${DESTDIR}
             -DCMAKE_DEBUG_POSTFIX:STRING=d
@@ -161,6 +163,8 @@ elseif(FLATPAK)
         ${_gen}
         CMAKE_ARGS
             -DCMAKE_INSTALL_PREFIX:STRING=${DESTDIR}
+            -DCMAKE_INSTALL_LIBDIR:STRING=lib
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
             -DCMAKE_MODULE_PATH:STRING=${PROJECT_SOURCE_DIR}/../cmake/modules
             -DCMAKE_PREFIX_PATH:STRING=${DESTDIR}
             -DCMAKE_DEBUG_POSTFIX:STRING=d
@@ -189,6 +193,8 @@ else()
         ${_gen}
         CMAKE_ARGS
             -DCMAKE_INSTALL_PREFIX:STRING=${DESTDIR}
+            -DCMAKE_INSTALL_LIBDIR:STRING=lib
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
             -DCMAKE_PREFIX_PATH:STRING=${DESTDIR}
             -DBUILD_SHARED_LIBS:BOOL=OFF
             ${_cmake_osx_arch}

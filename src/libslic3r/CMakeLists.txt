@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 4.1)
 project(libslic3r)
 
 include(PrecompiledHeader)
@@ -814,26 +814,33 @@ endif()
 
 if(NOT BUILD_CLOUD_SLICER)
     if(NOT WIN32)
-        find_package(Freetype QUIET)
-        if(NOT TARGET Freetype::Freetype AND NOT TARGET freetype)
-            find_package(freetype CONFIG QUIET)
-        endif()
-        set(_slic3r_freetype_lib freetype)
-        if(TARGET Freetype::Freetype)
-            set(_slic3r_freetype_lib Freetype::Freetype)
-        elseif(TARGET freetype)
-            set(_slic3r_freetype_lib freetype)
-        elseif(FREETYPE_LIBRARIES)
-            set(_slic3r_freetype_lib ${FREETYPE_LIBRARIES})
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            find_package(PkgConfig REQUIRED)
+            pkg_check_modules(PKG_FREETYPE REQUIRED freetype2)
+            set(_slic3r_freetype_lib ${PKG_FREETYPE_LIBRARIES})
+            target_include_directories(libslic3r PRIVATE ${PKG_FREETYPE_INCLUDE_DIRS})
         else()
-            find_library(SLIC3R_FREETYPE_LIBRARY
-                NAMES freetype
-                PATHS ${CMAKE_PREFIX_PATH}
-                PATH_SUFFIXES lib
-                NO_DEFAULT_PATH
-            )
-            if(SLIC3R_FREETYPE_LIBRARY)
-                set(_slic3r_freetype_lib ${SLIC3R_FREETYPE_LIBRARY})
+            find_package(Freetype QUIET)
+            if(NOT TARGET Freetype::Freetype AND NOT TARGET freetype)
+                find_package(freetype CONFIG QUIET)
+            endif()
+            set(_slic3r_freetype_lib freetype)
+            if(TARGET Freetype::Freetype)
+                set(_slic3r_freetype_lib Freetype::Freetype)
+            elseif(TARGET freetype)
+                set(_slic3r_freetype_lib freetype)
+            elseif(FREETYPE_LIBRARIES)
+                set(_slic3r_freetype_lib ${FREETYPE_LIBRARIES})
+            else()
+                find_library(SLIC3R_FREETYPE_LIBRARY
+                    NAMES freetype
+                    PATHS ${CMAKE_PREFIX_PATH}
+                    PATH_SUFFIXES lib
+                    NO_DEFAULT_PATH
+                )
+                if(SLIC3R_FREETYPE_LIBRARY)
+                    set(_slic3r_freetype_lib ${SLIC3R_FREETYPE_LIBRARY})
+                endif()
             endif()
         endif()
         target_link_libraries(libslic3r ${_slic3r_freetype_lib})

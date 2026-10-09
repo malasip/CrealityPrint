@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 4.1)
 project(device_add_tests LANGUAGES CXX)
 enable_testing()
 add_executable(device_add_tests device_add_tests.cpp)

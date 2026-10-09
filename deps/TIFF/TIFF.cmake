@@ -2,13 +2,17 @@ find_package(OpenGL QUIET REQUIRED)
 
 set(_tiff_bundled_codec_args "")
 if (NOT WIN32)
+    set(_jpeg_lib "${DESTDIR}/lib/libjpeg.a")
+    if (NOT EXISTS "${_jpeg_lib}" AND EXISTS "${DESTDIR}/lib64/libjpeg.a")
+        set(_jpeg_lib "${DESTDIR}/lib64/libjpeg.a")
+    endif()
     set(_tiff_bundled_codec_args
         -DZLIB_INCLUDE_DIR:PATH=${DESTDIR}/include
         -DZLIB_LIBRARY:FILEPATH=${DESTDIR}/lib/libz.a
         -DZLIB_LIBRARY_RELEASE:FILEPATH=${DESTDIR}/lib/libz.a
         -DJPEG_INCLUDE_DIR:PATH=${DESTDIR}/include
-        -DJPEG_LIBRARY:FILEPATH=${DESTDIR}/lib/libjpeg.a
-        -DJPEG_LIBRARY_RELEASE:FILEPATH=${DESTDIR}/lib/libjpeg.a
+        -DJPEG_LIBRARY:FILEPATH=${_jpeg_lib}
+        -DJPEG_LIBRARY_RELEASE:FILEPATH=${_jpeg_lib}
         -Dlibdeflate:BOOL=OFF
     )
 endif()

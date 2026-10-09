@@ -1,6 +1,6 @@
 # PrusaSlicer specific CMake
 
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 4.1)
 project(qoi)
 
 add_library(qoi STATIC

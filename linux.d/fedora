@@ -20,16 +20,31 @@ REQUIRED_DEV_PACKAGES=(
     libtool
     m4
     mesa-libGLU-devel
-    mesa-libOSMesa-devel
+    mesa-compat-libOSMesa-devel
     ninja-build
     openssl-devel
     patchelf
     perl-FindBin
     texinfo
     wayland-protocols-devel
-    webkit2gtk4.0-devel
+    webkit2gtk4.1-devel
     wget
     libcurl-devel
+    make
+    patch
+    alsa-lib-devel
+    fontconfig-devel
+    libdeflate-devel
+    liblerc-devel
+    libsrtp-devel
+    opus-devel
+    speexdsp-devel
+    x264-devel
+    xz-devel
+    libquadmath-devel
+    rpm-build
+    flatpak
+    flatpak-builder
 )
 
 if [[ -n "$UPDATE_LIB" ]]

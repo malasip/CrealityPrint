@@ -1,0 +1,11 @@
+#!/bin/bash
+
+export ROOT=$(echo $ROOT | grep . || pwd)
+
+if [[ ! -f "${ROOT}/scripts/build_flatpak.sh" ]]; then
+    # When run from inside build directory
+    ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+fi
+
+exec "${ROOT}/scripts/build_flatpak.sh" "@CREALITYPRINT_VERSION@" "@SLIC3R_APP_NAME@" "@PROJECT_VERSION_EXTRA@" "$@"
+

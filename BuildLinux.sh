@@ -37,7 +37,7 @@ function check_available_memory_and_disk() {
 }
 
 function usage() {
-    echo "Usage: ./BuildLinux.sh [-1][-b][-c][-d][-i][-r][-s][-u]"
+    echo "Usage: ./BuildLinux.sh [-1][-b][-c][-d][-e][-f][-i][-m][-r][-s][-u]"
     echo "   -1: limit builds to 1 core (where possible)"
     echo "   -b: build in debug mode"
     echo "   -c: force a clean build"
@@ -45,6 +45,8 @@ function usage() {
     echo "   -h: this help output"
     echo "   -i: Generate appimage (optional)"
     echo "   -e: Generate deb package (optional)"
+    echo "   -f: Generate flatpak package (optional)"
+    echo "   -m: Generate rpm package (optional)"
     echo "   -r: skip ram and disk checks (low ram compiling)"
     echo "   -s: build orca-slicer (optional)"
     echo "   -u: update and build dependencies (optional and need sudo)"
@@ -55,7 +57,7 @@ function usage() {
 
 unset name
 unset NUM_THREADS
-while getopts ":1bcdghirsuej:" opt; do
+while getopts ":1bcdghirsuej:mf" opt; do
   case ${opt} in
     1 )
         export CMAKE_BUILD_PARALLEL_LEVEL=1
@@ -77,6 +79,12 @@ while getopts ":1bcdghirsuej:" opt; do
         ;;
     e )
         BUILD_DEB="1"
+        ;;
+    m )
+        BUILD_RPM="1"
+        ;;
+    f )
+        BUILD_FLATPAK="1"
         ;;
     r )
 	    SKIP_RAM_CHECK="1"
@@ -231,6 +239,18 @@ echo "[9/9] Generating Linux app..."
             chmod 755 ${ROOT}/build/src/BuildLinuxDeb.sh
             ${ROOT}/build/src/BuildLinuxDeb.sh
         fi
+        if [[ -n "${BUILD_RPM}" ]] && [[ -e ${ROOT}/build/src/BuildLinuxRpm.sh ]]
+        then
+            chmod 755 ${ROOT}/build/src/BuildLinuxRpm.sh
+            ${ROOT}/build/src/BuildLinuxRpm.sh
+        fi
+        if [[ -n "${BUILD_FLATPAK}" ]] && [[ -e ${ROOT}/build/src/BuildLinuxFlatpak.sh ]]
+        then
+            chmod 755 ${ROOT}/build/src/BuildLinuxFlatpak.sh
+            ${ROOT}/build/src/BuildLinuxFlatpak.sh
+        fi
     popd
 echo "done"
+elif [[ -n "${BUILD_FLATPAK}" ]] && [[ -e ${ROOT}/scripts/build_flatpak.sh ]]; then
+    ${ROOT}/scripts/build_flatpak.sh
 fi

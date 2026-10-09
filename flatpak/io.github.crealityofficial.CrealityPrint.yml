@@ -382,7 +382,7 @@ modules:
       - |
         export CFLAGS=""
         export CXXFLAGS=""
-        mkdir -p build
+        rm -rf build && mkdir -p build
         cmake . -B build \
           -GNinja \
           -DENABLE_BREAKPAD=OFF \

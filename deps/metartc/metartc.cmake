@@ -4,6 +4,9 @@ orcaslicer_add_cmake_project(metartc
   # GIT_TAG v1.9.2
   URL https://github.com/CrealityOfficial/metartc/archive/refs/tags/v1.0.0.tar.gz
   URL_HASH SHA256=696780282b3a9324e87d451ee2c8889e3ebc93c45d06db46571208477bc93d9a
+  CMAKE_ARGS
+    "-DCMAKE_C_FLAGS:STRING=-O2 -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=return-mismatch"
+
   #PATCH_COMMAND ${patch_command}
 )
 

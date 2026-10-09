@@ -1,0 +1,169 @@
+#!/bin/bash
+
+export ROOT=$(echo $ROOT | grep . || pwd)
+export NCORES=`nproc --all`
+
+while getopts ":h" opt; do
+  case ${opt} in
+    h ) echo "Usage: ./BuildLinuxRpm.sh"
+        echo "   Packages the built artifacts into an .rpm"
+        exit 0
+        ;;
+  esac
+done
+
+echo -n "[9/9] Generating Linux rpm package..."
+
+if ! command -v rpmbuild >/dev/null 2>&1; then
+  echo
+  echo "Error: rpmbuild is required to build RPM packages." >&2
+  echo "Please install it with: sudo dnf install -y rpm-build" >&2
+  exit 1
+fi
+
+ARCH_RAW=$(uname -m)
+case "$ARCH_RAW" in
+  x86_64) ARCH=x86_64;;
+  aarch64|arm64) ARCH=aarch64;;
+  loongarch64|loongarch) ARCH=loongarch64;;
+  riscv64) ARCH=riscv64;;
+  *) ARCH=$ARCH_RAW;;
+esac
+
+RPM_TOPDIR="$(pwd)/rpm_build"
+STAGE_DIR="$(pwd)/rpm_stage"
+APP_DIR="opt/@SLIC3R_APP_NAME@"
+BIN_DIR="$APP_DIR/bin"
+LIB_DIR="$APP_DIR/lib"
+RES_DIR="$APP_DIR/resources"
+USR_BIN="usr/bin"
+USR_SHARE_APPS="usr/share/applications"
+USR_ICONS="usr/share/icons/hicolor"
+
+rm -rf "$RPM_TOPDIR" "$STAGE_DIR" 2>/dev/null
+mkdir -p "$RPM_TOPDIR/BUILD" \
+         "$RPM_TOPDIR/RPMS" \
+         "$RPM_TOPDIR/SOURCES" \
+         "$RPM_TOPDIR/SPECS" \
+         "$RPM_TOPDIR/SRPMS"
+
+mkdir -p "$STAGE_DIR/$BIN_DIR" \
+         "$STAGE_DIR/$LIB_DIR" \
+         "$STAGE_DIR/$RES_DIR" \
+         "$STAGE_DIR/$USR_BIN" \
+         "$STAGE_DIR/$USR_SHARE_APPS" \
+         "$STAGE_DIR/$USR_ICONS/32x32/apps" \
+         "$STAGE_DIR/$USR_ICONS/128x128/apps" \
+         "$STAGE_DIR/$USR_ICONS/192x192/apps"
+
+# Copy resources and binary
+cp -a ../resources/. "$STAGE_DIR/$RES_DIR/"
+chmod -R a+rX "$STAGE_DIR/$RES_DIR"
+cp -f src/@SLIC3R_APP_CMD@ "$STAGE_DIR/$BIN_DIR/@SLIC3R_APP_CMD@"
+
+# Bundle libmspack if available
+SOURCE_BINARY="src/@SLIC3R_APP_CMD@"
+STAGED_BINARY="$STAGE_DIR/$BIN_DIR/@SLIC3R_APP_CMD@"
+MSPACK_LIB=$(ldd "$SOURCE_BINARY" | awk '$1 == "libmspack.so.0" { print $3; exit }')
+PATCHELF_TOOL=$(command -v patchelf || true)
+if [ -n "$MSPACK_LIB" ] && [ -f "$MSPACK_LIB" ] && [ -n "$PATCHELF_TOOL" ]; then
+  cp -L "$MSPACK_LIB" "$STAGE_DIR/$LIB_DIR/libmspack.so.0"
+  chmod 755 "$STAGE_DIR/$LIB_DIR/libmspack.so.0"
+  "$PATCHELF_TOOL" --set-rpath '$ORIGIN/../lib' "$STAGED_BINARY"
+fi
+
+# Strip runtime binary
+STRIP_TOOL=$(command -v llvm-strip || command -v strip || true)
+if [ -n "$STRIP_TOOL" ]; then
+  "$STRIP_TOOL" --strip-unneeded "$STAGED_BINARY" 2>/dev/null || true
+fi
+
+# Wrapper in /usr/bin
+cat << EOF > "$STAGE_DIR/$USR_BIN/@SLIC3R_APP_CMD@"
+#!/bin/bash
+export LC_ALL=C
+exec "/$BIN_DIR/@SLIC3R_APP_CMD@" "\$@"
+EOF
+chmod 755 "$STAGE_DIR/$USR_BIN/@SLIC3R_APP_CMD@"
+
+# Desktop file
+if [ -f "../src/platform/unix/CrealityPrint.desktop" ]; then
+  cp "../src/platform/unix/CrealityPrint.desktop" "$STAGE_DIR/$USR_SHARE_APPS/@SLIC3R_APP_NAME@.desktop"
+  sed -i "s#Exec=.*#Exec=/usr/bin/@SLIC3R_APP_CMD@#" "$STAGE_DIR/$USR_SHARE_APPS/@SLIC3R_APP_NAME@.desktop"
+  sed -i "s#Icon=.*#Icon=@SLIC3R_APP_NAME@#" "$STAGE_DIR/$USR_SHARE_APPS/@SLIC3R_APP_NAME@.desktop"
+  chmod 644 "$STAGE_DIR/$USR_SHARE_APPS/@SLIC3R_APP_NAME@.desktop"
+fi
+
+# Icons
+if [ -f "../resources/images/@SLIC3R_APP_NAME@_32px.png" ]; then
+  cp ../resources/images/@SLIC3R_APP_NAME@_32px.png "$STAGE_DIR/$USR_ICONS/32x32/apps/@SLIC3R_APP_NAME@.png"
+fi
+if [ -f "../resources/images/@SLIC3R_APP_NAME@_128px.png" ]; then
+  cp ../resources/images/@SLIC3R_APP_NAME@_128px.png "$STAGE_DIR/$USR_ICONS/128x128/apps/@SLIC3R_APP_NAME@.png"
+fi
+if [ -f "../resources/images/@SLIC3R_APP_NAME@_192px.png" ]; then
+  cp ../resources/images/@SLIC3R_APP_NAME@_192px.png "$STAGE_DIR/$USR_ICONS/192x192/apps/@SLIC3R_APP_NAME@.png"
+fi
+
+# Create RPM spec file
+SPEC_FILE="$RPM_TOPDIR/SPECS/@SLIC3R_APP_NAME@.spec"
+cat << EOF > "$SPEC_FILE"
+Name:           @SLIC3R_APP_NAME@
+Version:        @CREALITYPRINT_VERSION@
+Release:        1.%{?dist}
+Summary:        @SLIC3R_APP_NAME@ 3D Slicing Application
+License:        AGPLv3
+URL:            https://www.creality.com
+AutoReqProv:    yes
+
+%define _build_id_links         none
+%define debug_package           %{nil}
+%define __strip                 /bin/true
+%define __requires_exclude      ^libmspack\\.so\\.0.*$
+
+%description
+@SLIC3R_APP_NAME@ 3D slicing application packaged for RPM-based Linux systems.
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}
+cp -a $STAGE_DIR/* %{buildroot}/
+
+%post
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q /usr/share/icons/hicolor || true
+fi
+if command -v xdg-desktop-menu >/dev/null 2>&1; then
+  xdg-desktop-menu forceupdate || true
+fi
+
+%postun
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q /usr/share/icons/hicolor || true
+fi
+if command -v xdg-desktop-menu >/dev/null 2>&1; then
+  xdg-desktop-menu forceupdate || true
+fi
+
+%files
+/opt/@SLIC3R_APP_NAME@
+/usr/bin/@SLIC3R_APP_CMD@
+/usr/share/applications/@SLIC3R_APP_NAME@.desktop
+/usr/share/icons/hicolor/*/apps/@SLIC3R_APP_NAME@.png
+EOF
+
+rpmbuild --define "_topdir $RPM_TOPDIR" \
+         --target "$ARCH" \
+         -bb "$SPEC_FILE"
+
+cp "$RPM_TOPDIR"/RPMS/"$ARCH"/*.rpm .
+rm -rf "$RPM_TOPDIR" "$STAGE_DIR" 2>/dev/null
+
+echo "done"
+
