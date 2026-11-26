@@ -956,16 +956,14 @@ WXLRESULT MainFrame::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam
             const LONG work_width = work_area.right - work_area.left;
             const LONG work_height = work_area.bottom - work_area.top;
 
-            // The maximized outer rectangle is exactly the current monitor's work area.
-            // Keep the maximum tracking size in sync as wxWidgets may have initialized it
-            // from the primary monitor, which clips the client layout on a larger secondary
-            // monitor when using the custom captionless frame.
+            // Maximize to this monitor's work area. Windows also applies the
+            // tracking limits when restoring a normal window, which may span monitors.
             min_max_info->ptMaxPosition.x = work_area.left - monitor_area.left;
             min_max_info->ptMaxPosition.y = work_area.top - monitor_area.top;
             min_max_info->ptMaxSize.x = work_width;
             min_max_info->ptMaxSize.y = work_height;
-            min_max_info->ptMaxTrackSize.x = work_width;
-            min_max_info->ptMaxTrackSize.y = work_height;
+            min_max_info->ptMaxTrackSize.x = std::max(min_max_info->ptMaxTrackSize.x, work_width);
+            min_max_info->ptMaxTrackSize.y = std::max(min_max_info->ptMaxTrackSize.y, work_height);
 
             // Enforce the current toolbar width during native edge dragging too:
             // deferred move/DPI handlers may not have refreshed wx size hints yet.
@@ -2094,7 +2092,12 @@ void MainFrame::slice_plate(SliceSelectType type)
         wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SLICE_ALL));
     else
         wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SLICE_PLATE));
-	this->m_tabpanel->SetSelection(tpPreview);
+    // The queued slice event owns grouping and slicing for this request.
+    // Do not also enqueue the Preview tab's automatic slicing callback.
+    const bool tab_event_enabled = m_tab_event_enabled;
+    m_tab_event_enabled = false;
+    this->m_tabpanel->SetSelection(tpPreview);
+    m_tab_event_enabled = tab_event_enabled;
     this->m_topbar->SetSelection(tpPreview);
 }
 
@@ -2914,6 +2917,10 @@ static wxMenu* generate_help_menu(MainFrame* mainframe)
         }, "", nullptr, []() {
             return true;
         });
+
+    if (wxGetApp().is_editor())
+        append_menu_item(helpMenu, wxID_ANY, _L("Check for Preset Updates"), _L("Check for Preset Updates"),
+            [](wxCommandEvent &) { UpdateParams::getInstance().checkParamsNeedUpdate(true); });
 
     // -- hide the network test
     //append_menu_item(helpMenu, wxID_ANY, _L("Open Network Test"), _L("Open Network Test"), [](wxCommandEvent&) {

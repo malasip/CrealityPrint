@@ -130,6 +130,8 @@ enum InfillPattern : int {
     ipMonotonicLine,     
 	ipSupportBase,
     ipConcentricInternal,
+    // Append internal patterns to preserve the numeric values stored in caches.
+    ipFloatingConcentric,
     ipCount
 };
 
@@ -473,6 +475,7 @@ enum class BedTemperatureMode { UseMaxTemperature, UseFirstMaterial };
 // BBS
 enum LayerSeq {
     flsAuto, 
+    flsGraySafe,
     flsCutomize
 };
 
@@ -1144,6 +1147,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,               tree_support_auto_brim))
     ((ConfigOptionFloat,              tree_support_brim_width))
     ((ConfigOptionBool,               detect_narrow_internal_solid_infill))
+    ((ConfigOptionBool,               detect_floating_vertical_shell))
     // ((ConfigOptionBool,               adaptive_layer_height))
     ((ConfigOptionFloat,              support_bottom_interface_spacing))
     ((ConfigOptionEnum<PerimeterGeneratorType>, wall_generator))
@@ -1257,6 +1261,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionPercent,              top_bottom_infill_wall_overlap))
     ((ConfigOptionFloatsNullable,       sparse_infill_speed))
     ((ConfigOptionPercent, skeleton_infill_density))
+    ((ConfigOptionPercent, minimum_skeleton_infill_density))
     ((ConfigOptionPercent, skin_infill_density))
     ((ConfigOptionFloat, infill_lock_depth))
     ((ConfigOptionFloat, skin_infill_depth))
@@ -1293,6 +1298,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInt, solid_infill_filament))
     ((ConfigOptionFloatsOrPercentsNullable, internal_solid_infill_line_width))
     ((ConfigOptionFloatsNullable, internal_solid_infill_speed))
+    ((ConfigOptionFloatsOrPercentsNullable, vertical_shell_speed))
     // Detect thin walls.
     ((ConfigOptionBool, detect_thin_wall))
     ((ConfigOptionFloatsOrPercentsNullable, top_surface_line_width))
@@ -1409,6 +1415,10 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionString,              machine_end_gcode))
     ((ConfigOptionStrings,             filament_end_gcode))
     ((ConfigOptionFloats,              filament_flow_ratio))
+    ((ConfigOptionFloats,              filament_pre_flush_volume))
+    ((ConfigOptionPercents,            filament_pre_flush_speed_ratio))
+    ((ConfigOptionFloats,              filament_pre_flush_tower_time))
+    ((ConfigOptionFloats,              filament_pre_flush_tower_volume))
     ((ConfigOptionBools,               enable_pressure_advance))
     ((ConfigOptionFloats,              pressure_advance))
     ((ConfigOptionFloat,               fan_kickstart))
@@ -1468,6 +1478,7 @@ PRINT_CONFIG_CLASS_DEFINE(
 
     ((ConfigOptionFloat,               max_volumetric_extrusion_rate_slope))
     ((ConfigOptionFloat,               max_volumetric_extrusion_rate_slope_segment_length))
+    ((ConfigOptionBool,                extrusion_rate_smoothing_external_perimeter_only))
     
     ((ConfigOptionPercents,            retract_before_wipe))
     ((ConfigOptionFloats,              retraction_length))
@@ -1491,7 +1502,10 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                manual_filament_change))
     ((ConfigOptionBool,                single_extruder_multi_material_priming))
     ((ConfigOptionBool,                wipe_tower_no_sparse_layers))
+    ((ConfigOptionInt,                 wipe_tower_extra_interlayer_wipe_layers))
     ((ConfigOptionString,              change_filament_gcode))
+    ((ConfigOptionFloat,               time_flush_interval))
+    ((ConfigOptionString,              time_flush_gcode))
     ((ConfigOptionString,              change_extrusion_role_gcode))
     ((ConfigOptionFloatsNullable,      travel_speed))
     ((ConfigOptionFloatsNullable,      travel_speed_z))
@@ -1654,6 +1668,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloats,             nozzle_diameter))
     ((ConfigOptionBool,               reduce_infill_retraction))
     ((ConfigOptionBool,               ooze_prevention))
+    ((ConfigOptionBool,               wait_for_temperature_after_toolchange))
     ((ConfigOptionString,             filename_format))
     ((ConfigOptionStrings,            post_process))
     ((ConfigOptionString,             printer_model))
@@ -1710,7 +1725,9 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionPercent,            wipe_tower_extra_spacing))
     ((ConfigOptionEnum<PrimeTowerStartIroningType>, prime_tower_start_ironing))
     ((ConfigOptionFloat,              prime_tower_start_offset))
+    ((ConfigOptionBool,               prime_tower_toolchange_at_start))
     ((ConfigOptionFloat,              prime_tower_corner_rib_length))
+    ((ConfigOptionBool,               prime_tower_fillet_wall))
     ((ConfigOptionFloat,              wipe_tower_max_purge_speed))
     ((ConfigOptionInt,                wipe_tower_filament))
     ((ConfigOptionFloats,             wiping_volumes_extruders))
@@ -1721,6 +1738,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionInt,                bottom_fill_flush_layers))
     ((ConfigOptionInt,                top_fill_flush_layers))
     ((ConfigOptionFloatOrPercent, skeleton_flush_slowdown_speed))
+    ((ConfigOptionFloat,          no_prime_tower_retract_restart_extra))
     ((ConfigOptionBool,               flush_into_solid_skeleton))
     ((ConfigOptionFloat,              flush_multiplier))
     ((ConfigOptionFloat,              z_offset))
@@ -1764,6 +1782,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionBool,               multicolor_method))
 
     // Mixed Filament Configuration
+    ((ConfigOptionFloat,              mixed_color_min_sublayer_height))
     ((ConfigOptionFloat,              mixed_color_layer_height_a))
     ((ConfigOptionFloat,              mixed_color_layer_height_b))
     ((ConfigOptionBool,               mixed_filament_gradient_mode))

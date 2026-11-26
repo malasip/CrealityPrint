@@ -6,6 +6,8 @@
 #include "GUI_App.hpp"
 #include "BaseColorSpectraCache.hpp"
 #include "OfficialMaterialColorCache.hpp"
+#include "ProfileUpdatePolicy.hpp"
+#include "ProfilePackageIO.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include <nlohmann/json.hpp>
 #include "GUI_Init.hpp"
@@ -167,7 +169,6 @@
 #include "ParamsDialog.hpp"
 
 #include "KBShortcutsDialog.hpp"
-#include "DownloadProgressDialog.hpp"
 #include "CloudDownloadProgressDialog.hpp"
 #include "AppUpdater.hpp"
 #include "AppUpdateDialogs.hpp"
@@ -261,6 +262,9 @@ static AppUpdateProgressDialog* g_update_progress_dlg = nullptr;
 static bool g_update_ready_dialog_showing = false;
 static std::atomic<bool> g_async_material_list_update_running { false };
 static std::atomic<bool> g_async_machine_list_refresh_running { false };
+static std::atomic<bool> g_async_begin_guide_refresh_running { false };
+// Accessed only on the UI thread; duplicate guide requests share completion.
+static std::vector<std::string> g_begin_guide_refresh_sequences;
 static std::atomic<bool> g_app_exiting { false };
 
 using PresetNameReplacements = std::vector<std::pair<std::string, std::string>>;
@@ -1737,12 +1741,13 @@ static void register_win32_device_notification_event()
         auto plater = (main_frame == nullptr) ? nullptr : main_frame->plater();
 //        if (wParam == RIM_INPUTSINK && plater != nullptr && main_frame->IsActive()) {
         if (wParam == RIM_INPUT && plater != nullptr && main_frame->IsActive()) {
-        RAWINPUT raw;
-			UINT rawSize = sizeof(RAWINPUT);
-			::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &rawSize, sizeof(RAWINPUTHEADER));
-			if (raw.header.dwType == RIM_TYPEHID && plater->get_mouse3d_controller().handle_raw_input_win32(raw.data.hid.bRawData, raw.data.hid.dwSizeHid))
-				return true;
-		}
+            RAWINPUT raw{};
+            UINT rawSize = sizeof(raw);
+            if (::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &rawSize, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+                raw.header.dwType == RIM_TYPEHID &&
+                plater->get_mouse3d_controller().handle_raw_input_win32(raw.header.hDevice, raw.data.hid.bRawData, raw.data.hid.dwSizeHid))
+                return true;
+        }
         return false;
     });
 
@@ -2405,17 +2410,6 @@ void GUI_App::post_init()
         hms_query = new HMSQuery();
 
     m_show_gcode_window = app_config->get_bool("show_gcode_window");
-    if (m_networking_need_update) {
-        //updating networking
-        int ret = updating_bambu_networking();
-        if (!ret) {
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__<<":networking plugin updated successfully";
-            //restart_networking();
-        }
-        else {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__<<":networking plugin updated failed";
-        }
-    }
 
     // The extra CallAfter() is needed because of Mac, where this is the only way
     // to popup a modal dialog on start without screwing combo boxes.
@@ -2438,10 +2432,12 @@ void GUI_App::post_init()
 #if CUSTOM_CXCLOUD
             std::string http_url = get_http_url(app_config->get_country_code());
             std::string language = GUI::into_u8(current_language_code());
-            std::string network_ver = Slic3r::NetworkAgent::get_version();
             bool        sys_preset  = app_config->get("sync_system_preset") == "true";
             
-            this->preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
+            // The updater skips network plug-in downloads for the uninstalled version.
+            this->preset_updater->sync(http_url, language, "00.00.00.00", sys_preset ? preset_bundle : nullptr);
+            if (sys_preset)
+                UpdateParams::getInstance().startPeriodicChecks();
 
             //this->check_new_version_cx();
             if (is_user_login() && app_config->get("stealth_mode") == "false") {
@@ -2644,6 +2640,7 @@ void GUI_App::shutdown()
         m_satisfaction_survey_manager->shutdown();
     g_app_exiting = true;
     m_is_closing = true;
+    UpdateParams::getInstance().shutdown();
     BOOST_LOG_TRIVIAL(info) << "GUI_App::shutdown exit";
 }
 
@@ -2755,6 +2752,9 @@ static std::string decode(std::string const& extra, std::string const& path = {}
 
 int GUI_App::download_plugin(std::string name, std::string package_name, InstallProgressFn pro_fn, WasCancelledFn cancel_fn)
 {
+    if (name == "plugins")
+        return -1;
+
     int result = 0;
     json j;
     std::string err_msg;
@@ -3092,13 +3092,6 @@ void GUI_App::remove_old_networking_plugins()
     }
 }
 
-int GUI_App::updating_bambu_networking()
-{
-    DownloadProgressDialog dlg(_L("Downloading Bambu Network Plug-in"));
-    dlg.ShowModal();
-    return 0;
-}
-
 bool GUI_App::check_networking_version()
 {
     std::string network_ver = Slic3r::NetworkAgent::get_version();
@@ -3369,6 +3362,10 @@ void GUI_App::init_networking_callbacks()
 
 GUI_App::~GUI_App()
 {
+    g_app_exiting = true;
+    UpdateParams::getInstance().shutdown();
+    if (m_native_profile_update_thread.joinable())
+        m_native_profile_update_thread.join();
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< boost::format(": enter");
     uninstall_satisfaction_survey_event_filter();
     m_satisfaction_survey_manager.reset();
@@ -3582,18 +3579,23 @@ void GUI_App::init_app_config()
             root = wxFileName::GetHomeDir() + wxS("/.config");
         set_data_dir((root + "/" + GetAppName()).ToUTF8().data());
 #endif
-        DataMigration::Options migration;
-        migration.target = std::filesystem::u8path(Slic3r::data_dir());
-        migration.resources = std::filesystem::u8path(resources_dir());
-        migration.data_version = CREALITYPRINT_DATA_VERSION;
-        migration.application_version = CREALITYPRINT_VERSION;
-        migration.alpha = boost::algorithm::icontains(std::string(PROJECT_VERSION_EXTRA), "alpha");
-        migration.validate_preset = DataMigration::validate_preset_readonly;
         try {
+            DataMigration::Options migration;
+            migration.target = std::filesystem::u8path(Slic3r::data_dir());
+            migration.resources = std::filesystem::u8path(resources_dir());
+            migration.data_version = CREALITYPRINT_DATA_VERSION;
+            migration.application_version = CREALITYPRINT_VERSION;
+            migration.alpha = boost::algorithm::icontains(std::string(PROJECT_VERSION_EXTRA), "alpha");
+            migration.validate_preset = DataMigration::validate_preset_readonly;
             DataMigration::initialize(migration);
         } catch (const std::exception& error) {
-            // Include filesystem/permission failures in the non-interactive migration error path.
-            throw DataMigration::Error(error.what());
+            // The migration engine preserves legacy user data when the transaction fails.
+            // Continue silently and initialize the application configuration normally.
+            BOOST_LOG_TRIVIAL(warning) << "Skipping data directory migration; continuing startup in "
+                                       << Slic3r::data_dir() << ": " << error.what();
+        } catch (...) {
+            BOOST_LOG_TRIVIAL(warning) << "Skipping data directory migration after an unknown error; continuing startup in "
+                                       << Slic3r::data_dir();
         }
         fs::create_directories(fs::path(Slic3r::data_dir()) / "log");
         chdir(encode_path((Slic3r::data_dir() + "/log").c_str()).c_str());
@@ -4181,18 +4183,20 @@ bool GUI_App::isAlpha()
     return is_alpha;
 }
 
+// Strips a trailing "#<n>" extruder index (e.g. "nozzle_volume#2") so lookups
+// hit the base key for any extruder, not just #0/#1.
+std::string GUI_App::strip_extruder_index_suffix(const std::string& key)
+{
+    size_t pos = key.find_last_of('#');
+    if (pos != std::string::npos && pos + 1 < key.size() &&
+        key.find_first_not_of("0123456789", pos + 1) == std::string::npos)
+        return key.substr(0, pos);
+    return key;
+}
+
 bool GUI_App::isDevelopParams(const std::string key)
 {
-    std::string processed_key = key;
-    size_t pos = processed_key.find("#0");
-    if (pos != std::string::npos) {
-        processed_key.erase(pos, 2);
-    }
-
-    pos = processed_key.find("#1");
-    if (pos != std::string::npos) {
-        processed_key.erase(pos, 2);
-    }
+    std::string processed_key = strip_extruder_index_suffix(key);
 
     auto it = wxGetApp().m_DevelopParamslist.find(processed_key);
     if (it != wxGetApp().m_DevelopParamslist.end())
@@ -4204,16 +4208,7 @@ bool GUI_App::isDevelopParams(const std::string key)
 
 std::string GUI_App::getDevelopParamsType(const std::string key)
 {
-    std::string processed_key = key;
-    size_t pos = processed_key.find("#0");
-    if (pos != std::string::npos) {
-        processed_key.erase(pos, 2);
-    }
-
-    pos = processed_key.find("#1");
-    if (pos != std::string::npos) {
-        processed_key.erase(pos, 2);
-    }
+    std::string processed_key = strip_extruder_index_suffix(key);
 
     auto it = wxGetApp().m_DevelopParamslist.find(processed_key);
     if (it != wxGetApp().m_DevelopParamslist.end())
@@ -4376,6 +4371,9 @@ bool GUI_App::OnInit()
 int GUI_App::OnExit()
 {
     g_app_exiting = true;
+    UpdateParams::getInstance().shutdown();
+    if (m_native_profile_update_thread.joinable())
+        m_native_profile_update_thread.join();
     BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " start";
 
     // Clear resumable state on exit: remove any *.part files under the update cache root.
@@ -5344,6 +5342,8 @@ void  GUI_App::track_event(const std::string& event, const std::string& data)
             js["device_id"]      = system_id;
             js["client_id"]      = system_id;
             js["user_id"]        = wxGetApp().get_user().userId;
+            if (!js.contains("user_account_id"))
+                js["user_account_id"] = js["user_id"];
             final_data = js.dump();
         }
     } catch (...) {
@@ -6269,17 +6269,7 @@ if (res) {
 }
 
 void GUI_App::ShowDownNetPluginDlg() {
-    try {
-        auto iter = std::find_if(dialogStack.begin(), dialogStack.end(), [](auto dialog) {
-            return dynamic_cast<DownloadProgressDialog *>(dialog) != nullptr;
-        });
-        if (iter != dialogStack.end())
-            return;
-        DownloadProgressDialog dlg(_L("Downloading Bambu Network Plug-in"));
-        dlg.ShowModal();
-    } catch (std::exception &e) {
-        ;
-    }
+    // Legacy UI entry points still call this after setup or a preference change.
 }
 
 void GUI_App::ShowUserLogin(bool show,const wxString& loginUrl)
@@ -6714,18 +6704,18 @@ void GUI_App::refresh_machine_list_for_region()
         g_async_machine_list_refresh_running = false;
     }).detach();
 }
-bool GUI_App::check_machine_list()
+bool GUI_App::check_machine_list(bool* machine_list_updated)
 {
+    if (machine_list_updated)
+        *machine_list_updated = false;
 #ifdef WIN32    
     if(single_instance_checker()->IsAnotherRunning())
     {
         return false;
     }
 #endif
-    bool result = false;
+    json remote_printers = json::array();
     bool machine_list_downloaded = false;
-    auto printer_list_file = fs::path(data_dir()).append("system").append("Creality").append("machineList.json").string();
-    //boost::filesystem::remove(printer_list_file);
     std::string base_url              = get_cloud_api_url();
                         auto        preupload_profile_url = "/api/cxy/v2/slice/profile/official/printerList";
                         std::map<std::string, std::string> extra_headers = get_extra_header();
@@ -6747,9 +6737,11 @@ bool GUI_App::check_machine_list()
                                     }
                                     try{
                                         json j = json::parse(body);
+                                        if (j.value("code", -1) != 0)
+                                            return false;
                                         json printer_list = j["result"];
                                         json list = printer_list["printerList"];
-                                        if(list.empty()){
+                                        if(!list.is_array()){
                                             return false;
                                         }
                                         auto out_printer_list_file = fs::path(data_dir()).append("system")
@@ -6761,6 +6753,7 @@ bool GUI_App::check_machine_list()
                                         c << std::setw(4) << printer_list << std::endl;
                                         c.close();
                                         machine_list_downloaded = !c.fail();
+                                        remote_printers = std::move(list);
                                         return true;
                                     }catch(...){
                                         return false;
@@ -6772,6 +6765,9 @@ bool GUI_App::check_machine_list()
     // keeps the add-printer navigation tree in sync with what was just written.
     if (machine_list_downloaded)
         ProfileFamilyLoader::get_instance()->reload_machine_list();
+
+    if (machine_list_updated)
+        *machine_list_updated = machine_list_downloaded;
 
     //download material list
      auto material_list_file = fs::path(data_dir()).append("system").append("Creality").append("materialList.json").string();
@@ -6812,57 +6808,26 @@ bool GUI_App::check_machine_list()
     //检测是否有需要自己更新参数包
     std::vector<json> printer_version_list;
     
-    if(!boost::filesystem::exists(printer_list_file)||!boost::filesystem::exists(material_list_file))
+    // Keep cached catalogs for offline browsing, but only a fresh successful
+    // response authorizes automatic package installation for this account/region.
+    if (!machine_list_downloaded || !boost::filesystem::exists(material_list_file))
         return false;
-    try 
+    try
     {
-        std::string contents;
-        boost::nowide::ifstream t(printer_list_file);
-        std::stringstream buffer;
-        buffer << t.rdbuf();
-        contents=buffer.str();
-        json jLocal = json::parse(contents);
-        json pmodels = jLocal["printerList"];
-        std::map<std::string, size_t> queued_multi_extruder_profiles;
-        for (const auto& printer : pmodels)
-        {
-            std::string name = printer["name"].get<std::string>();
-            const json& nozzle_diameters = printer["nozzleDiameter"];
-            std::string nozzleDiameter = nozzle_diameters[0].get<std::string>();
-            const std::string printer_int_name = printer.value("printerIntName", std::string());
-            const bool omit_nozzle_from_name = nozzle_diameters.size() > 1 &&
-                printer_int_name != "Sermoon D3 Pro" && name != "Creality Sermoon D3 Pro";
-            std::string printer_model;
-            if(name.find("Creality") != std::string::npos||name.find("SPARKX") != std::string::npos){
-                printer_model = name;
-            }else{
-                printer_model = "Creality " + name;
-            }
-            const std::string machine_name = omit_nozzle_from_name ? printer_model :
-                (boost::format("%1% %2% nozzle") % printer_model % nozzleDiameter).str();
-            boost::filesystem::path filePath = boost::filesystem::path(data_dir()).append("system").append("Creality").append("machine").append(machine_name + ".json");
-            if (!boost::filesystem::exists(filePath))
-            {
-                if (!omit_nozzle_from_name) {
-                    printer_version_list.push_back(printer);
-                    continue;
-                }
-
-                const auto queued = queued_multi_extruder_profiles.find(machine_name);
-                if (queued == queued_multi_extruder_profiles.end()) {
-                    queued_multi_extruder_profiles.emplace(machine_name, printer_version_list.size());
-                    printer_version_list.push_back(printer);
-                } else {
-                    const std::string queued_nozzle =
-                        printer_version_list[queued->second]["nozzleDiameter"][0].get<std::string>();
-                    if (queued_nozzle != "0.4" && nozzleDiameter == "0.4")
-                        printer_version_list[queued->second] = printer;
-                }
+        const auto added_printers = nsUpdateParams::getAddedPrinterNames();
+        const auto machine_dir = fs::path(data_dir()) / "system" / "Creality" / "machine";
+        for (const auto& entry : ProfileUpdatePolicy::select_automatic_packages(remote_printers, added_printers)) {
+            if (ProfileUpdatePolicy::needs_install(fs::exists(machine_dir / (entry.first + ".json")),
+                                                   entry.second.value("showVersion", std::string()))) {
+                BOOST_LOG_TRIVIAL(info) << "check_machine_list: installing missing printer " << entry.first
+                                        << ", available=" << entry.second.value("showVersion", std::string());
+                printer_version_list.push_back(entry.second);
             }
         }
         json j;
         j["command"] = "update_preset_params";
         j["data"] = printer_version_list;
+        j["_automatic_update"] = true;
         if(printer_version_list.empty()){
             return true;
         }
@@ -6876,9 +6841,75 @@ bool GUI_App::check_machine_list()
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  load local machine list failed, %1%.") % e.what();
     }
 
-    return true;
+    return false;
 }
 std::mutex mtx;
+class ProfileInstallTransaction
+{
+public:
+    ProfileInstallTransaction()
+        : m_backup_root(fs::temp_directory_path() / fs::unique_path("creality-profile-backup-%%%%-%%%%-%%%%"))
+    {
+        fs::create_directories(m_backup_root);
+    }
+
+    ~ProfileInstallTransaction()
+    {
+        try {
+            if (!m_committed) {
+                for (auto it = m_entries.rbegin(); it != m_entries.rend(); ++it) {
+                    const fs::path& target = it->second.target;
+                    if (it->second.existed) {
+                        fs::create_directories(target.parent_path());
+                        fs::copy_file(it->second.backup, target, fs::copy_option::overwrite_if_exists);
+                    } else if (fs::exists(target)) {
+                        fs::remove(target);
+                    }
+                }
+                BOOST_LOG_TRIVIAL(warning) << "Parameter package installation rolled back, files="
+                                           << m_entries.size();
+            }
+            if (fs::exists(m_backup_root))
+                fs::remove_all(m_backup_root);
+        } catch (const std::exception& error) {
+            BOOST_LOG_TRIVIAL(error) << "Failed to roll back parameter package installation: " << error.what();
+        }
+    }
+
+    void track(const fs::path& target)
+    {
+        const std::string key = target.string();
+        if (m_entries.find(key) != m_entries.end())
+            return;
+        Entry entry;
+        entry.target = target;
+        entry.existed = fs::exists(target);
+        if (entry.existed) {
+            entry.backup = m_backup_root / std::to_string(m_entries.size());
+            fs::copy_file(target, entry.backup);
+        }
+        m_entries.emplace(key, std::move(entry));
+    }
+
+    void commit()
+    {
+        m_committed = true;
+        if (fs::exists(m_backup_root))
+            fs::remove_all(m_backup_root);
+    }
+
+private:
+    struct Entry
+    {
+        fs::path target;
+        fs::path backup;
+        bool existed {false};
+    };
+
+    fs::path m_backup_root;
+    std::map<std::string, Entry> m_entries;
+    bool m_committed {false};
+};
 
 static std::vector<std::string> update_package_nozzle_diameters(const pt::ptree& printer)
 {
@@ -6905,13 +6936,17 @@ static bool update_package_uses_bare_multi_extruder_name(const pt::ptree& printe
         update_package_printer_model(printer) != "Creality Sermoon D3 Pro";
 }
 
-static fs::path downloaded_update_package_path(const pt::ptree& printer)
+static fs::path downloaded_update_package_path(const pt::ptree& printer,
+                                                const fs::path& directory = fs::temp_directory_path())
 {
     const std::string zip_url = printer.get<std::string>("zipUrl", "");
     const size_t separator = zip_url.find_last_of('/');
     if (zip_url.empty() || separator == std::string::npos)
         return {};
-    return fs::path(fs::temp_directory_path()).append(zip_url.substr(separator + 1));
+    const std::string filename = zip_url.substr(separator + 1);
+    if (filename.empty() || filename == "." || filename == ".." || filename.find('\\') != std::string::npos)
+        return {};
+    return directory / filename;
 }
 
 static bool update_package_has_multi_extruder_variant_schema(const fs::path& archive_path,
@@ -6968,7 +7003,8 @@ static bool update_package_has_multi_extruder_variant_schema(const fs::path& arc
     return has_variant_schema;
 }
 
-static std::vector<pt::ptree> select_update_param_packages(const pt::ptree& packages)
+static std::vector<pt::ptree> select_update_param_packages(const pt::ptree& packages,
+                                                           const fs::path& directory = fs::temp_directory_path())
 {
     struct SelectedPackage
     {
@@ -6988,7 +7024,7 @@ static std::vector<pt::ptree> select_update_param_packages(const pt::ptree& pack
         const std::vector<std::string> nozzles = update_package_nozzle_diameters(printer);
         const std::string profile_name = update_package_printer_model(printer);
         const std::pair<bool, bool> rank {
-            update_package_has_multi_extruder_variant_schema(downloaded_update_package_path(printer), nozzles.size()),
+            update_package_has_multi_extruder_variant_schema(downloaded_update_package_path(printer, directory), nozzles.size()),
             !nozzles.empty() && nozzles.front() == "0.4"
         };
         const auto selected = selected_multi_extruder_packages.find(profile_name);
@@ -7003,7 +7039,7 @@ static std::vector<pt::ptree> select_update_param_packages(const pt::ptree& pack
 
     for (const auto& [profile_name, selected] : selected_multi_extruder_packages) {
         BOOST_LOG_TRIVIAL(info) << "Multi-extruder parameter update " << profile_name << " selected "
-                                << downloaded_update_package_path(result[selected.result_index]).filename().string();
+                                << downloaded_update_package_path(result[selected.result_index], directory).filename().string();
     }
     return result;
 }
@@ -7179,20 +7215,39 @@ static void normalize_multi_extruder_filament_variants(json& filament_data)
     }
 }
 
-bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& materials_json)
+bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& materials_json, bool& profiles_changed, ProfileInstallTransaction& transaction, bool update_cover = true, const fs::path& directory = fs::temp_directory_path())
 {
         std::string printer_model  = update_package_printer_model(v);
         std::string showVersion = v.get_child("showVersion").data();
         std::string zipUrl      = v.get_child("zipUrl").data();
         std::string thumbnail      = v.get<std::string>("thumbnail", "");
         std::vector<std::string> nozzleDiameters = update_package_nozzle_diameters(v);
-        fs::path tmp_path = downloaded_update_package_path(v);
+        fs::path tmp_path = downloaded_update_package_path(v, directory);
         
         if(!fs::exists(tmp_path))
         {
             return false;
         }
-        bool bHasUpdateMachine = false;        
+        // Record each committed file, including changes made before a later
+        // entry fails. Partial updates must still be reflected by the UI.
+        auto write_profile = [&](const std::string& path, const json& content) {
+            if (ProfilePackageIO::matches(std::filesystem::u8path(path), content))
+                return;
+            transaction.track(fs::path(path));
+            const std::string temporary = path + ".tmp";
+            {
+                boost::nowide::ofstream output;
+                output.exceptions(std::ios::failbit | std::ios::badbit);
+                output.open(temporary, std::ios::out | std::ios::trunc);
+                output << std::setw(4) << content << std::endl;
+                output.close();
+            }
+            const auto error = Slic3r::rename_file(temporary, path);
+            if (error)
+                throw std::system_error(error, "Cannot replace parameter profile");
+            profiles_changed = true;
+        };
+        bool machine_installed = false;
         auto        old_machine_name = tmp_path.stem().string();
         std::string nozzle           = nozzleDiameters.empty() ? "0.4" : nozzleDiameters[0];
         const std::string printer_int_name = v.get<std::string>("printerIntName", "");
@@ -7271,7 +7326,11 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
         };
         std::string default_materials = "";
         for (mz_uint i = 0; i < num_entries; ++i) {
-            if (mz_zip_reader_file_stat(&archive_in, i, &stat)) {
+            if (!mz_zip_reader_file_stat(&archive_in, i, &stat)) {
+                close_zip_reader(&archive_in);
+                return false;
+            }
+            {
                 try{
                     std::string name(stat.m_filename);
                     if (!boost::algorithm::iends_with(name, ".json")) {
@@ -7279,9 +7338,8 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                     }
                     std::vector<unsigned char> buffer_input(stat.m_uncomp_size);
                     std::replace(name.begin(), name.end(), '\\', '/');
-                    if (!mz_zip_reader_extract_to_mem(&archive_in, i, buffer_input.data(), buffer_input.size(), 0)) {
-                        continue;
-                    }
+                    if (!mz_zip_reader_extract_to_mem(&archive_in, i, buffer_input.data(), buffer_input.size(), 0))
+                        throw std::runtime_error("Failed to extract parameter package entry: " + name);
                     json json_in = json::parse(reinterpret_cast<const char*>(buffer_input.data()),
                                                     reinterpret_cast<const char*>(buffer_input.data() +
                                                                                     buffer_input.size()));
@@ -7367,15 +7425,12 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                                                                .append("machine")
                                                                                .append(printer_model + ".json")
                                                                                .string();
-                        if (!fs::exists(out_machine_model_json_file) &&
-                            fs::exists(legacy_machine_model_json_file)) {
-                            boost::nowide::ifstream legacy_file(legacy_machine_model_json_file);
-                            std::stringstream legacy_buffer;
-                            legacy_buffer << legacy_file.rdbuf();
-                            json legacy_json = json::parse(legacy_buffer.str());
-                            if (legacy_json.value("type", std::string()) == "machine_model")
-                                fs::rename(legacy_machine_model_json_file, out_machine_model_json_file);
-                        }
+                        transaction.track(fs::path(legacy_machine_model_json_file));
+                        transaction.track(fs::path(out_machine_model_json_file));
+                        if (ProfilePackageIO::migrate_machine_model(
+                                std::filesystem::u8path(legacy_machine_model_json_file),
+                                std::filesystem::u8path(out_machine_model_json_file)))
+                            profiles_changed = true;
                         if(!fs::exists(out_machine_model_json_file)){
                             json json_out;
                             json_out["type"] = "machine_model";
@@ -7395,16 +7450,15 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                             std::string new_printer_model = printer_model;
                             boost::replace_all(new_printer_model, " ", "_");
                             json_out["model_id"] = new_printer_model;
-                            boost::nowide::ofstream c;
-                            c.open(out_machine_model_json_file, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_out << std::endl;
-                            c.close();
+                            write_profile(out_machine_model_json_file, json_out);
                         }else{
                             std::string contents;
-                            boost::nowide::ifstream t(out_machine_model_json_file);
-                            std::stringstream buffer;
-                            buffer << t.rdbuf();
-                            contents=buffer.str();
+                            {
+                                boost::nowide::ifstream input(out_machine_model_json_file);
+                                std::stringstream buffer;
+                                buffer << input.rdbuf();
+                                contents = buffer.str();
+                            } // Close before replacing this file on Windows.
                             json json_in = json::parse(contents);
                             auto nozzles = json_in["nozzle_diameter"].get<std::string>();
                             std::vector<std::string> existing_nozzles;
@@ -7426,10 +7480,7 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                 }
                             }
 
-                            boost::nowide::ofstream c;
-                            c.open(out_machine_model_json_file, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_in << std::endl;
-                            c.close();
+                            write_profile(out_machine_model_json_file, json_in);
 
                         }
                         json new_model_elem;
@@ -7441,22 +7492,7 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                                             .append("machine")
                                                             .append(out_machine_name + ".json")
                                                             .string();
-                        if(!fs::exists(out_machine_json_file)){
-                            boost::nowide::ofstream c;
-                            c.open(out_machine_json_file, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_out << std::endl;
-                            c.close();
-                            bHasUpdateMachine = true;
-
-                        }else{
-                            auto out_machine_json_file_tmp = out_machine_json_file+".tmp";
-                            boost::nowide::ofstream c;
-                            c.open(out_machine_json_file_tmp, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_out << std::endl;
-                            c.close();
-                            fs::remove(out_machine_json_file);
-                            fs::rename(out_machine_json_file_tmp, out_machine_json_file);
-                        }
+                        write_profile(out_machine_json_file, json_out);
                         if (omit_nozzle_from_name) {
                             for (const std::string& legacy_nozzle : supported_nozzles) {
                                 const std::string legacy_name = printer_model + " " + legacy_nozzle + " nozzle";
@@ -7464,8 +7500,9 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                                                             .append("Creality")
                                                                             .append("machine")
                                                                             .append(legacy_name + ".json");
-                                if (fs::exists(legacy_machine_json_file))
-                                    fs::remove(legacy_machine_json_file);
+                                transaction.track(legacy_machine_json_file);
+                                if (fs::exists(legacy_machine_json_file) && fs::remove(legacy_machine_json_file))
+                                    profiles_changed = true;
                                 removeProfile("machine_list", legacy_name, "machine/" + legacy_name + ".json");
                             }
                         }
@@ -7473,6 +7510,7 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                         new_elem["name"] = out_machine_name;
                         new_elem["sub_path"] = "machine/" + out_machine_name + ".json";
                         updateProfile("machine_list", new_elem);
+                        machine_installed = true;
                     } else if (boost::algorithm::istarts_with(name, "Materials")) {
                         static std::set<std::string> array_keys = {"filament_type", "filament_vendor", "filament_start_gcode",
                                                     "filament_end_gcode"};
@@ -7578,8 +7616,9 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                                                   .append("Creality")
                                                                   .append("filament")
                                                                   .append(legacy_basename + ".json");
-                                if (fs::exists(old_filament_json_file))
-                                    fs::remove(old_filament_json_file);
+                                transaction.track(old_filament_json_file);
+                                if (fs::exists(old_filament_json_file) && fs::remove(old_filament_json_file))
+                                    profiles_changed = true;
                                 removeProfile("filament_list", legacy_basename,
                                               "filament/" + legacy_basename + ".json");
                             }
@@ -7590,20 +7629,7 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                                             .append("filament")
                                                             .append(basename + ".json")
                                                             .string();
-                        if(!fs::exists(out_filament_json_file)){
-                            boost::nowide::ofstream c;
-                            c.open(out_filament_json_file, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_out << std::endl;
-                            c.close();
-                        }else{
-                            auto out_filament_json_file_tmp = out_filament_json_file+".tmp";
-                            boost::nowide::ofstream c;
-                            c.open(out_filament_json_file_tmp, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_out << std::endl;
-                            c.close();
-                            fs::remove(out_filament_json_file);
-                            fs::rename(out_filament_json_file_tmp, out_filament_json_file);
-                        }
+                        write_profile(out_filament_json_file, json_out);
                         json new_elem;
                         new_elem["name"] = basename;
                         new_elem["sub_path"] = "filament/" + basename + ".json";
@@ -7628,6 +7654,7 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                         bool is_visible = has(basename);
                                         if (!is_visible) {
                                             app_config->set(section_name, basename, "true");
+                                            profiles_changed = true;
                                         }
                                     }
                                 }
@@ -7687,8 +7714,9 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                                                 .append("Creality")
                                                                 .append("process")
                                                                 .append(legacy_basename + ".json");
-                                if (fs::exists(old_process_json_file))
-                                    fs::remove(old_process_json_file);
+                                transaction.track(old_process_json_file);
+                                if (fs::exists(old_process_json_file) && fs::remove(old_process_json_file))
+                                    profiles_changed = true;
                                 removeProfile("process_list", legacy_basename,
                                               "process/" + legacy_basename + ".json");
                             }
@@ -7699,20 +7727,7 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                                             .append("process")
                                                             .append(basename + ".json")
                                                             .string();
-                        if(!fs::exists(out_process_json_file)){
-                            boost::nowide::ofstream c;
-                            c.open(out_process_json_file, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_out << std::endl;
-                            c.close();
-                        }else{
-                            auto out_process_json_file_tmp = out_process_json_file+".tmp";
-                            boost::nowide::ofstream c;
-                            c.open(out_process_json_file_tmp, std::ios::out | std::ios::trunc);
-                            c << std::setw(4) << json_out << std::endl;
-                            c.close();
-                            fs::remove(out_process_json_file);
-                            fs::rename(out_process_json_file_tmp, out_process_json_file);
-                        }
+                        write_profile(out_process_json_file, json_out);
                         json new_elem;
                         new_elem["name"] = basename;
                         new_elem["sub_path"] = "process/" + basename + ".json";
@@ -7730,7 +7745,11 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
         if (!close_zip_reader(&archive_in)) {
             return false;
         }
-        sync_printer_cover("Creality", printer_model, thumbnail);
+        // An empty/truncated package must not advance the installation receipt.
+        if (!machine_installed)
+            return false;
+        if (update_cover)
+            sync_printer_cover("Creality", printer_model, thumbnail);
         std::lock_guard<std::mutex> lock(mtx);
 
 
@@ -7745,6 +7764,7 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                 for (auto& elem : cache_json["Creality"]) {
                     if (elem["name"] == printer_model && elem["nozzleDiameter"][0] == nozzleDiameters[0]) {
                         found = true;
+                        elem["nozzleDiameter"] = nozzleDiameters;
                         elem["showVersion"] = showVersion;
                         elem["updating"] = false;
                     }
@@ -7869,7 +7889,10 @@ static void apply_device_add_config_snapshot(json& profile_json,
 static DeviceAddPreparation prepare_device_add(json selected_printers,
                                                json profile_json,
                                                const AppConfig::VendorMap& enabled_vendors,
-                                               const std::map<std::string, std::string>& enabled_filaments)
+                                               const std::map<std::string, std::string>& enabled_filaments,
+                                               const std::string& active_vendor,
+                                               const std::string& active_model,
+                                               const std::string& active_nozzle)
 {
     DeviceAddPreparation result;
     apply_device_add_config_snapshot(profile_json, enabled_vendors, enabled_filaments);
@@ -7889,6 +7912,11 @@ static DeviceAddPreparation prepare_device_add(json selected_printers,
     const json system_catalog = load_catalog(fs::path(data_dir()) / "system" / "Creality" / "machineList.json");
     const json bundled_catalog = load_catalog(fs::path(resources_dir()) / "profiles" / "Creality" / "machineList.json");
     DeviceAddUtils::resolve_printer_selections(selected_printers, profile_json["model"], system_catalog, bundled_catalog);
+    if (DeviceAddUtils::ensure_printer_nozzle_selected(
+            selected_printers, profile_json["model"], active_vendor, active_model, active_nozzle)) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": included active printer in filament selection, vendor="
+                                << active_vendor << ", model=" << active_model << ", nozzle=" << active_nozzle;
+    }
 
     struct SelectedNozzle
     {
@@ -7974,6 +8002,473 @@ static DeviceAddPreparation prepare_device_add(json selected_printers,
     result.profile_json      = std::move(profile_json);
     result.valid             = true;
     return result;
+}
+
+namespace {
+
+struct NativeProfileDownloads
+{
+    fs::path directory = fs::temp_directory_path() / fs::unique_path("creality-profile-update-%%%%-%%%%-%%%%");
+    json catalog;
+    json requested = json::array();
+    bool succeeded = false;
+
+    NativeProfileDownloads() { fs::create_directories(directory); }
+    ~NativeProfileDownloads()
+    {
+        // This directory is uniquely owned by the request, including failures.
+        boost::system::error_code ignored;
+        fs::remove_all(directory, ignored);
+    }
+};
+
+json fetch_profile_update_data(const std::string &base_url, const std::string &endpoint,
+                               const std::map<std::string, std::string> &headers, const json &request)
+{
+    json result;
+    Http http = Http::post(base_url + endpoint);
+    http.clear_header();
+    for (const auto &header : headers)
+        http.header(header.first, header.second);
+    http.header("Content-Type", "application/json")
+        .header("__CXY_REQUESTID_", to_string(boost::uuids::random_generator()()))
+        .timeout_connect(5).timeout_max(30)
+        .set_post_body(request.dump())
+        .on_progress([](Http::Progress, bool &cancel) { cancel = g_app_exiting.load(); })
+        .on_complete([&](std::string body, unsigned status) {
+            if (status != 200)
+                return;
+            const json response = json::parse(body, nullptr, false);
+            if (response.is_object() && response.value("code", -1) == 0 && response.contains("result"))
+                result = response["result"];
+        })
+        .on_error([](std::string, std::string error, unsigned status) {
+            BOOST_LOG_TRIVIAL(warning) << "Parameter update request failed: status=" << status << ", " << error;
+        }).perform_sync();
+    return result;
+}
+
+void write_profile_update_catalog(const fs::path &path, const json &data)
+{
+    boost::nowide::ofstream output;
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output.open(path.string(), std::ios::out | std::ios::trunc);
+    output << data.dump(4);
+    output.close();
+}
+
+std::set<std::string> existing_added_profile_files(const std::set<std::string> &added)
+{
+    std::set<std::string> files;
+    const fs::path directory = fs::path(data_dir()) / "system" / "Creality" / "machine";
+    for (const auto &name : added)
+        if (fs::exists(directory / (name + ".json")))
+            files.insert(name);
+    return files;
+}
+
+} // namespace
+
+void GUI_App::update_preset_params_from_notification(const json &confirmed)
+{
+    if (m_native_profile_update_running || m_is_closing || g_app_exiting || !mainframe || !preset_bundle || !plater())
+        return;
+    if (m_native_profile_update_thread.joinable())
+        m_native_profile_update_thread.join();
+
+    auto added = nsUpdateParams::getAddedPrinterNames();
+    const auto approved = ProfileUpdatePolicy::select_packages(confirmed);
+    for (auto it = added.begin(); it != added.end();)
+        if (approved.count(*it) == 0) it = added.erase(it); else ++it;
+    const auto installed = nsUpdateParams::loadInstalledPrinterVersions();
+    const auto files = existing_added_profile_files(added);
+    const std::string base_url = get_cloud_api_url();
+    const auto headers = get_extra_header();
+    const std::string region = app_config->get("region");
+    const std::string user_id = app_config->get("cloud", "user_id");
+    m_native_profile_update_running = true;
+    UpdateParams::getInstance().closeParamsUpdateTip();
+
+    auto finish_without_install = [this](bool failed) {
+        m_native_profile_update_running = false;
+        if (g_app_exiting || m_is_closing || !mainframe || !plater())
+            return;
+        auto *notifications = plater()->get_notification_manager();
+        notifications->close_update_params_tip(_u8L("Updating parameter packages..."));
+        UpdateParams::getInstance().finishUpdate(json::array(), failed ?
+            _L("Failed to update parameter packages. Please try again.") : _L("All added printers are up to date."), failed);
+    };
+
+    try {
+        m_native_profile_update_thread = std::thread([this, base_url, headers, region, user_id,
+                                                      added, approved, installed, files, finish_without_install] {
+            std::shared_ptr<NativeProfileDownloads> downloads;
+            try {
+                downloads = std::make_shared<NativeProfileDownloads>();
+                auto stable_headers = headers;
+                stable_headers["__CXY_OS_LANG_"] = "0";
+                const std::string printer_endpoint = "/api/cxy/v2/slice/profile/official/printerList";
+                downloads->catalog = fetch_profile_update_data(base_url, printer_endpoint, stable_headers, {{"engineVersion", "3.0.0"}});
+                if (!downloads->catalog.is_object() || !downloads->catalog.contains("printerList") ||
+                    !downloads->catalog["printerList"].is_array())
+                    throw std::runtime_error("Invalid printer catalog response");
+
+                // Keep stable profile names, but use release notes in the UI language.
+                if (headers.at("__CXY_OS_LANG_") != "0" && !g_app_exiting) {
+                    const json localized = fetch_profile_update_data(base_url, printer_endpoint, headers, {{"engineVersion", "3.0.0"}});
+                    if (localized.is_object() && localized.contains("printerList") && localized["printerList"].is_array()) {
+                        std::map<std::string, std::string> notes_by_url;
+                        for (const auto &entry : localized["printerList"])
+                            if (entry.is_object() && entry.contains("zipUrl") && entry["zipUrl"].is_string())
+                                notes_by_url[entry["zipUrl"].get<std::string>()] = ProfileUpdatePolicy::release_notes(entry);
+                        for (auto &entry : downloads->catalog["printerList"])
+                            if (entry.is_object() && entry.contains("zipUrl") && entry["zipUrl"].is_string()) {
+                                const auto notes = notes_by_url.find(entry["zipUrl"].get<std::string>());
+                                if (notes != notes_by_url.end() && !notes->second.empty())
+                                    entry["descriptionI18n"] = notes->second;
+                            }
+                    }
+                }
+                for (const auto &entry : ProfileUpdatePolicy::select_added_updates(downloads->catalog["printerList"], added, installed, files)) {
+                    const auto &accepted = approved.at(entry.first);
+                    // Confirmation authorizes these exact packages, not a newer
+                    // release or another model discovered during the download.
+                    if (accepted.value("showVersion", std::string()) != entry.second.value("showVersion", std::string()) ||
+                        accepted.value("zipUrl", std::string()) != entry.second.value("zipUrl", std::string()))
+                        throw std::runtime_error("Parameter catalog changed after confirmation; check again");
+                    downloads->requested.push_back(entry.second);
+                }
+                if (!downloads->requested.empty() && !g_app_exiting) {
+                    const json materials = fetch_profile_update_data(base_url, "/api/cxy/v2/slice/profile/official/materialList",
+                        stable_headers, {{"engineVersion", "3.0.0"}, {"pageSize", 1000}});
+                    if (!materials.is_object() || !materials.contains("list") || !materials["list"].is_array() || materials["list"].empty())
+                        throw std::runtime_error("Invalid material catalog response");
+                    write_profile_update_catalog(downloads->directory / "machineList.json", downloads->catalog);
+                    write_profile_update_catalog(downloads->directory / "materialList.json", {{"materials", materials["list"]}});
+                    pt::ptree requested;
+                    std::istringstream input(downloads->requested.dump());
+                    pt::read_json(input, requested);
+                    const auto candidates = include_multi_extruder_update_candidates(requested, downloads->directory / "machineList.json");
+                    CurlConnectionPool pool(3);
+                    std::map<std::string, std::string> queued_paths;
+                    for (const auto &item : candidates) {
+                        const std::string url = item.second.get<std::string>("zipUrl", "");
+                        const fs::path archive = downloaded_update_package_path(item.second, downloads->directory);
+                        if (archive.empty())
+                            throw std::runtime_error("Parameter archive URL is missing or invalid");
+                        const auto queued = queued_paths.emplace(archive.string(), url);
+                        if (!queued.second && queued.first->second != url)
+                            throw std::runtime_error("Parameter archives have conflicting filenames");
+                        if (queued.second && !pool.addDownload(url, archive.string()))
+                            throw std::runtime_error("Cannot queue parameter archive download");
+                    }
+                    if (!pool.performDownloads([] { return g_app_exiting.load(); }))
+                        throw std::runtime_error("Parameter archive download failed");
+                }
+                downloads->succeeded = !g_app_exiting;
+            } catch (const std::exception &error) {
+                BOOST_LOG_TRIVIAL(error) << "Native parameter update failed: " << error.what();
+            }
+            if (g_app_exiting)
+                return;
+            CallAfter([this, downloads, base_url, region, user_id, added, finish_without_install] {
+                if (g_app_exiting || m_is_closing || !mainframe || !preset_bundle)
+                    return;
+                if (!downloads || !downloads->succeeded || region != app_config->get("region") ||
+                    user_id != app_config->get("cloud", "user_id") || base_url != get_cloud_api_url()) {
+                    finish_without_install(true);
+                    return;
+                }
+                try {
+                    // The user may have removed a printer or another operation may
+                    // have installed it during download. Never downgrade or add it.
+                    std::set<std::string> still_added;
+                    const auto current_added = nsUpdateParams::getAddedPrinterNames();
+                    std::set_intersection(added.begin(), added.end(), current_added.begin(), current_added.end(),
+                                          std::inserter(still_added, still_added.end()));
+                    json pending = json::array();
+                    for (const auto &entry : ProfileUpdatePolicy::select_added_updates(downloads->requested, still_added,
+                            nsUpdateParams::loadInstalledPrinterVersions(), existing_added_profile_files(still_added)))
+                        pending.push_back(entry.second);
+                    if (pending.empty()) {
+                        finish_without_install(false);
+                        return;
+                    }
+                    const json request = {{"data", pending}, {"_begin_guide_downloaded", true}};
+                    if (!install_preset_packages(request, downloads->directory.string(), true))
+                        finish_without_install(true);
+                } catch (const std::exception &error) {
+                    BOOST_LOG_TRIVIAL(error) << "Native parameter update completion failed: " << error.what();
+                    finish_without_install(true);
+                }
+            });
+        });
+    } catch (const std::exception &error) {
+        BOOST_LOG_TRIVIAL(error) << "Cannot start parameter update: " << error.what();
+        finish_without_install(true);
+    }
+}
+
+bool GUI_App::install_preset_packages(const json &request, const std::string &prepared_directory, bool notify)
+{
+    // The transaction and app_config mutations must not overlap another install.
+    static std::mutex install_mutex;
+    std::unique_lock<std::mutex> install_lock(install_mutex, std::try_to_lock);
+    if (!install_lock.owns_lock())
+        return false;
+    try {
+        pt::ptree root;
+        std::istringstream input(request.dump());
+        pt::read_json(input, root);
+        pt::ptree data_node = root.get_child("data");
+        const bool automatic_update = root.get<bool>("_automatic_update", false);
+        const fs::path profile_vendor_dir = fs::path(data_dir()).append("system").append("Creality");
+        ProfileInstallTransaction install_transaction;
+        const bool guide_downloaded = root.get<bool>("_begin_guide_downloaded", false);
+        auto filament_file = fs::path(data_dir()).append("system").append("Creality").append("materialList.json");
+        const fs::path package_directory = prepared_directory.empty() ? fs::temp_directory_path() : fs::path(prepared_directory);
+        if (!prepared_directory.empty()) {
+            // Native downloads are staged separately. Catalogs participate in
+            // the same rollback as the profiles and version receipts.
+            for (const char *name : {"machineList.json", "materialList.json"}) {
+                const fs::path target = profile_vendor_dir / name;
+                install_transaction.track(target);
+                fs::copy_file(package_directory / name, target, fs::copy_option::overwrite_if_exists);
+            }
+        }
+
+        if (!guide_downloaded && !fs::exists(filament_file)) {
+            std::string base_url              = get_cloud_api_url();
+            auto        material_profile_url = "/api/cxy/v2/slice/profile/official/materialList";
+            Http http2 = Http::post(base_url + material_profile_url);
+            json        j2;
+            j2["engineVersion"]  = "3.0.0";
+            j2["pageSize"] = 1000;
+            boost::uuids::uuid uuid = boost::uuids::random_generator()();
+            http2.header("Content-Type", "application/json").header("__CXY_REQUESTID_", to_string(uuid)).set_post_body(j2.dump()).on_complete([=, &install_transaction](std::string body, unsigned status) {
+                            if(status!=200){
+                                return false;
+                            }
+                             json j = json::parse(body);
+                                json printer_list = j["result"]["list"];
+                                if(printer_list.empty()){
+                                    return false;
+                                }
+                                json list;
+                                list["materials"] = printer_list;
+                                install_transaction.track(filament_file);
+                                boost::nowide::ofstream c;
+                                c.open(filament_file.string(), std::ios::out | std::ios::trunc);
+                                c << std::setw(4) << list << std::endl;
+                                c.close();
+                                return true;
+                        }).perform_sync();
+        }
+        if (!guide_downloaded) {
+                std::string base_url              = get_cloud_api_url();
+                auto        preupload_profile_url = "/api/cxy/v2/slice/profile/official/printerList";
+                Http::set_extra_headers(get_extra_header());
+                Http http = Http::post(base_url + preupload_profile_url);
+                json        j;
+                j["engineVersion"]  = "3.0.0";
+                boost::uuids::uuid uuid = boost::uuids::random_generator()();
+                    http.header("Content-Type", "application/json")
+                        .header("__CXY_REQUESTID_", to_string(uuid))
+                        .set_post_body(j.dump())
+                        .timeout_connect(TIMEOUT_CONNECT)
+                        .timeout_max(TIMEOUT_RESPONSE)
+                        .on_complete([&](std::string body, unsigned status) {
+                            if(status!=200){
+                                return;
+                            }
+                            try{
+                                json j = json::parse(body);
+                                json printer_list = j["result"];
+                                auto out_printer_list_file = fs::path(data_dir()).append("system")
+                                                                 .append("Creality")
+                                                                 .append("machineList.json")
+                                                                 .string();
+                                install_transaction.track(fs::path(out_printer_list_file));
+                                boost::nowide::ofstream c;
+                                c.open(out_printer_list_file, std::ios::out | std::ios::trunc);
+                                c << std::setw(4) << printer_list << std::endl;
+                                c.close();
+                            }catch(...){
+                                return;
+                            }
+                        }).perform_sync();
+
+            }
+        json profile_json;
+        bool profile_manifest_needs_recovery = false;
+        auto profile_file = fs::path(data_dir()).append("system").append("Creality.json");
+        if (fs::exists(profile_file)) {
+            try {
+                boost::nowide::ifstream ifs(profile_file.string());
+                ifs >> profile_json;
+            } catch (const nlohmann::json::exception& error) {
+                BOOST_LOG_TRIVIAL(error) << "Failed to load installed Creality profile manifest "
+                                         << profile_file.string() << ": " << error.what();
+            }
+        }
+        if (!profile_json.is_object()) {
+            const auto bundled_profile_file = fs::path(resources_dir()).append("profiles").append("Creality.json");
+            try {
+                boost::nowide::ifstream ifs(bundled_profile_file.string());
+                ifs >> profile_json;
+            } catch (const nlohmann::json::exception& error) {
+                BOOST_LOG_TRIVIAL(error) << "Failed to load bundled Creality profile manifest "
+                                         << bundled_profile_file.string() << ": " << error.what();
+                return false;
+            }
+            if (!profile_json.is_object()) {
+                BOOST_LOG_TRIVIAL(error) << "Bundled Creality profile manifest is not a JSON object: "
+                                         << bundled_profile_file.string();
+                return false;
+            }
+            profile_manifest_needs_recovery = true;
+            BOOST_LOG_TRIVIAL(warning) << "Using bundled Creality profile manifest because the installed manifest "
+                                       << "is missing or invalid: " << profile_file.string();
+        }
+        auto cache_file = fs::path(data_dir()).append("system").append("Creality").append("profile_version.json");
+        json cache_json;
+        if (fs::exists(cache_file)) {
+            boost::nowide::ifstream ifs(cache_file.string());
+            ifs >> cache_json;
+            ifs.close();
+        }
+        json materials_json;
+
+        if (fs::exists(filament_file)) {
+                boost::nowide::ifstream ifs(filament_file.string());
+                ifs >> materials_json;
+                ifs.close();
+            }else{
+                return false;
+            }
+        const fs::path machine_list_file = fs::path(data_dir()).append("system")
+                                                            .append("Creality")
+                                                            .append("machineList.json");
+        const pt::ptree update_packages =
+            include_multi_extruder_update_candidates(data_node, machine_list_file);
+        //下载机器参数包
+        if (!guide_downloaded) {
+            try {
+                CurlConnectionPool pool(3);
+                for(const auto &v:update_packages)
+                {
+                    std::string zipUrl      = v.second.get_child("zipUrl").data();
+                    int         start_pos = zipUrl.find_last_of("/");
+                    boost::filesystem::path tmp_path = boost::filesystem::path(boost::filesystem::temp_directory_path()).append(zipUrl.substr(start_pos + 1));
+                    pool.addDownload(zipUrl, tmp_path.string());
+                }
+
+                if (!pool.performDownloads([] { return g_app_exiting.load(); }))
+                    return false;
+            } catch (const std::exception& e) {
+                std::cerr << "Error: " << e.what() << std::endl;
+                return false;
+            }
+        }
+        const json original_profile_json = profile_manifest_needs_recovery ? json() : profile_json;
+        const json original_cache_json = cache_json;
+        bool profiles_changed = false;
+        size_t installed_packages = 0;
+        const std::vector<pt::ptree> selected_packages = select_update_param_packages(update_packages, package_directory);
+        if (selected_packages.empty())
+            return false;
+        json installed_metadata = json::array();
+        std::set<std::string> updated_multi_extruder_models;
+        for(const pt::ptree& package : selected_packages)
+        {
+            if (UpdateParamPackage(package, profile_json, cache_json, materials_json, profiles_changed, install_transaction, !guide_downloaded, package_directory)) {
+                ++installed_packages;
+                std::ostringstream metadata;
+                pt::write_json(metadata, package, false);
+                installed_metadata.push_back(json::parse(metadata.str()));
+                if (update_package_uses_bare_multi_extruder_name(package))
+                    updated_multi_extruder_models.insert(update_package_printer_model(package));
+            }
+        }
+        update_multi_extruder_package_alias_versions(cache_json, update_packages,
+                                                      updated_multi_extruder_models);
+
+        if (installed_packages != selected_packages.size()) {
+            BOOST_LOG_TRIVIAL(error) << "Parameter package update incomplete: installed="
+                                     << installed_packages << ", requested=" << selected_packages.size();
+            return false;
+        }
+        std::string validation_error;
+        if (!ProfilePackageIO::validate_manifest(
+                std::filesystem::u8path(profile_vendor_dir.string()), profile_json, &validation_error)) {
+            BOOST_LOG_TRIVIAL(error) << "Parameter package validation failed: " << validation_error;
+            return false;
+        }
+
+        // UpdateParamPackage removes selected archives. Remove the unselected
+        // aliases as well after inspecting their variant metadata.
+        for (const auto& item : update_packages) {
+            const fs::path package_path = downloaded_update_package_path(item.second, package_directory);
+            if (!package_path.empty() && fs::exists(package_path))
+                fs::remove(package_path);
+        }
+
+
+
+        boost::nowide::ofstream c;
+        // Do not advance version receipts if the installed profile index cannot be saved.
+        c.exceptions(std::ios::failbit | std::ios::badbit);
+        if (profile_json != original_profile_json) {
+            install_transaction.track(profile_file);
+            c.open(profile_file.string(), std::ios::out | std::ios::trunc);
+            c << std::setw(4) << profile_json << std::endl;
+            c.close();
+            profiles_changed = true;
+        }
+        if (cache_json != original_cache_json) {
+            install_transaction.track(cache_file);
+            c.open(cache_file.string(), std::ios::out | std::ios::trunc);
+            c << std::setw(4) << cache_json << std::endl;
+            c.close();
+        }
+        BOOST_LOG_TRIVIAL(info) << "Parameter package update: installed=" << installed_packages
+                                << ", requested=" << selected_packages.size()
+                                << ", profiles_changed=" << profiles_changed;
+        install_transaction.commit();
+        CallAfter([this, automatic_update, profiles_changed, notify, installed_metadata] {
+            if (m_is_closing || mainframe == nullptr || preset_bundle == nullptr)
+                return;
+            if (profiles_changed) {
+                m_profile_reload_pending = true;
+                m_profile_reload_requires_project = false;
+            }
+            // Retry a pending reload even when a repeated download did
+            // not change the already installed files.
+            reload_updated_presets();
+            if (auto* current_plater = plater()) {
+                if (auto* canvas = current_plater->get_current_canvas3D())
+                    canvas->set_as_dirty();
+            }
+            // Updating unadded printers must not dismiss the pending
+            // confirmation for printers already added by the user.
+            if (!automatic_update)
+                UpdateParams::getInstance().hasUpdateParams();
+            if (notify) {
+                m_native_profile_update_running = false;
+                plater()->get_notification_manager()->close_update_params_tip(_u8L("Updating parameter packages..."));
+                wxString notice;
+                if (m_profile_reload_requires_project)
+                    notice = _L("The update will be applied when you create or reopen a project.");
+                else if (m_profile_reload_pending)
+                    notice = _L("The update will be applied after slicing finishes.");
+                UpdateParams::getInstance().finishUpdate(installed_metadata, notice);
+            }
+        });
+        return true;
+    } catch (const std::exception &error) {
+        BOOST_LOG_TRIVIAL(error) << "Parameter package installation failed: " << error.what();
+        return false;
+    }
 }
 
 std::string GUI_App::handle_web_request(std::string cmd)
@@ -8200,7 +8695,8 @@ std::string GUI_App::handle_web_request(std::string cmd)
                          CallAfter([this] {
                             send_app_message("logout");
                          });
-                         mainframe->get_printer_mgr_view()->destoryMqtt();
+                      if (mainframe && mainframe->get_printer_mgr_view())
+                          mainframe->get_printer_mgr_view()->clearMqttTarget();
                      app_config->set("sync_user_preset", "false");
                  }
 
@@ -8516,6 +9012,16 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     }
                     mainframe->update_title();
                 }
+            } else if (command_str == "get_added_preset_params") {
+                const auto catalog = json::parse(cmd).at("data");
+                const auto added = nsUpdateParams::getAddedPrinterNames();
+                const auto installed = nsUpdateParams::loadInstalledPrinterVersions();
+                const auto files = existing_added_profile_files(added);
+                const auto rows = ProfileUpdatePolicy::added_preset_rows(catalog, added, installed, files);
+                return json({{"command", command_str}, {"sequence_id", sequence_id.value_or("")},
+                             {"data", rows}, {"updating", native_profile_update_running()}}).dump();
+            } else if (command_str == "update_added_preset_params") {
+                update_preset_params_from_notification(json::parse(cmd).at("data"));
             } else if (command_str.compare("get_preset_params") == 0) {
                 json j;
                 j["sequence_id"] = "";
@@ -8635,163 +9141,7 @@ std::string GUI_App::handle_web_request(std::string cmd)
 
                 return "";
             } else if (command_str.compare("update_preset_params") == 0) {
-                pt::ptree data_node = root.get_child("data");
-                auto filament_file = fs::path(data_dir()).append("system").append("Creality").append("materialList.json");
-                
-                if (!fs::exists(filament_file)) {
-                    std::string base_url              = get_cloud_api_url();
-                    auto        material_profile_url = "/api/cxy/v2/slice/profile/official/materialList";
-                    Http http2 = Http::post(base_url + material_profile_url);
-                    json        j2;
-                    j2["engineVersion"]  = "3.0.0";
-                    j2["pageSize"] = 1000;
-                    boost::uuids::uuid uuid = boost::uuids::random_generator()();
-                    http2.header("Content-Type", "application/json").header("__CXY_REQUESTID_", to_string(uuid)).set_post_body(j2.dump()).on_complete([=](std::string body, unsigned status) {
-                                    if(status!=200){
-                                        return false;
-                                    }
-                                     json j = json::parse(body);
-                                        json printer_list = j["result"]["list"];
-                                        if(printer_list.empty()){
-                                            return false;
-                                        }
-                                        json list;
-                                        list["materials"] = printer_list;
-                                        boost::nowide::ofstream c;
-                                        c.open(filament_file.string(), std::ios::out | std::ios::trunc);
-                                        c << std::setw(4) << list << std::endl;
-                                        c.close();
-                                        return true;
-                                }).perform_sync();
-                }
-                if(true){
-                        std::string base_url              = get_cloud_api_url();
-                        auto        preupload_profile_url = "/api/cxy/v2/slice/profile/official/printerList";
-                        Http::set_extra_headers(get_extra_header());
-                        Http http = Http::post(base_url + preupload_profile_url);
-                        json        j;
-                        j["engineVersion"]  = "3.0.0";
-                        boost::uuids::uuid uuid = boost::uuids::random_generator()();
-                            http.header("Content-Type", "application/json")
-                                .header("__CXY_REQUESTID_", to_string(uuid))
-                                .set_post_body(j.dump())
-                                .timeout_connect(TIMEOUT_CONNECT)
-                                .timeout_max(TIMEOUT_RESPONSE)
-                                .on_complete([&](std::string body, unsigned status) {
-                                    if(status!=200){
-                                        return;
-                                    }
-                                    try{
-                                        json j = json::parse(body);
-                                        json printer_list = j["result"];
-                                        auto out_printer_list_file = fs::path(data_dir()).append("system")
-                                                                         .append("Creality")
-                                                                         .append("machineList.json")
-                                                                         .string();
-                                        boost::nowide::ofstream c;
-                                        c.open(out_printer_list_file, std::ios::out | std::ios::trunc);
-                                        c << std::setw(4) << printer_list << std::endl;
-                                        c.close();
-                                    }catch(...){
-                                        return;
-                                    }
-                                }).perform_sync();
-                        
-                    }
-                json profile_json;
-                auto profile_file = fs::path(data_dir()).append("system").append("Creality.json");
-                if (fs::exists(profile_file)) {
-                    boost::nowide::ifstream ifs(profile_file.string());
-                    ifs >> profile_json;
-                    ifs.close();
-                }
-                auto cache_file = fs::path(data_dir()).append("system").append("Creality").append("profile_version.json");
-                json cache_json;
-                if (fs::exists(cache_file)) {
-                    boost::nowide::ifstream ifs(cache_file.string());
-                    ifs >> cache_json;
-                    ifs.close();
-                }
-                json materials_json;
-                
-                if (fs::exists(filament_file)) {
-                        boost::nowide::ifstream ifs(filament_file.string());
-                        ifs >> materials_json;
-                        ifs.close();
-                    }else{
-                        return "";
-                    }
-                const fs::path machine_list_file = fs::path(data_dir()).append("system")
-                                                                    .append("Creality")
-                                                                    .append("machineList.json");
-                const pt::ptree update_packages =
-                    include_multi_extruder_update_candidates(data_node, machine_list_file);
-                //下载机器参数包               
-                try{
-                    CurlConnectionPool pool(3);
-                    for(const auto &v:update_packages)
-                    {
-                        std::string zipUrl      = v.second.get_child("zipUrl").data();
-                        int         start_pos = zipUrl.find_last_of("/");
-                        boost::filesystem::path tmp_path = boost::filesystem::path(boost::filesystem::temp_directory_path()).append(zipUrl.substr(start_pos + 1));
-                        pool.addDownload(zipUrl, tmp_path.string());
-                    }
-                    
-                    pool.performDownloads();
-                } catch (const std::exception& e) {
-                    std::cerr << "Error: " << e.what() << std::endl;
-                    return "";
-                }
-                std::vector<boost::thread> threads;
-                const std::vector<pt::ptree> selected_packages = select_update_param_packages(update_packages);
-                std::set<std::string> updated_multi_extruder_models;
-                for(const pt::ptree& package : selected_packages)
-                {
-                    if (UpdateParamPackage(package,boost::ref(profile_json),boost::ref(cache_json),boost::ref(materials_json)) &&
-                        update_package_uses_bare_multi_extruder_name(package))
-                        updated_multi_extruder_models.insert(update_package_printer_model(package));
-                    //threads.emplace_back(UpdateParamPackage, v.second,boost::ref(profile_json),boost::ref(cache_json),boost::ref(materials_json));
-                }
-                update_multi_extruder_package_alias_versions(cache_json, update_packages,
-                                                              updated_multi_extruder_models);
-
-                // UpdateParamPackage removes selected archives. Remove the unselected
-                // aliases as well after inspecting their variant metadata.
-                for (const auto& item : update_packages) {
-                    const fs::path package_path = downloaded_update_package_path(item.second);
-                    if (!package_path.empty() && fs::exists(package_path))
-                        fs::remove(package_path);
-                }
-                
-                
-
-                // 等待所有线程完成
-                //for (auto& thread : threads) {
-                //    thread.join();
-                //}
-                boost::nowide::ofstream c;
-                c.open(profile_file.string(), std::ios::out | std::ios::trunc);
-                c << std::setw(4) << profile_json << std::endl;
-                c.close();
-                c.open(cache_file.string(), std::ios::out | std::ios::trunc);
-                c << std::setw(4) << cache_json << std::endl;
-                c.close();
-                CallAfter([this] { 
-                if(!wxGetApp().preset_bundle->printers.get_edited_preset().is_dirty&&!wxGetApp().preset_bundle->filaments.get_edited_preset().is_dirty&&!wxGetApp().preset_bundle->prints.get_edited_preset().is_dirty)
-                {
-                    auto* app_config = GUI::wxGetApp().app_config;
-                    GUI::wxGetApp().preset_bundle->load_presets(*app_config,
-                                                                    ForwardCompatibilitySubstitutionRule::EnableSilentDisableSystem);
-                    GUI::wxGetApp().load_current_presets();
-                    GUI::wxGetApp().plater()->set_bed_shape();
-                }
-                if (auto* plater = wxGetApp().plater()) {
-                    if (auto* canvas = plater->get_current_canvas3D())
-                        canvas->set_as_dirty();
-                    plater->Refresh();
-                }
-                UpdateParams::getInstance().hasUpdateParams();
-                });
+                install_preset_packages(json::parse(cmd));
             } else if (command_str.compare("refresh_all_device") == 0) {
                 CallAfter([this] { 
                 if (wxGetApp().mainframe->get_printer_mgr_view()) {
@@ -8921,10 +9271,21 @@ std::string GUI_App::handle_web_request(std::string cmd)
                                                        app_config->get_section(AppConfig::SECTION_FILAMENTS) :
                                                        std::map<std::string, std::string>();
                     json selected_printers = printersData["selected_printers"];
+                    std::string active_vendor;
+                    std::string active_model;
+                    std::string active_nozzle;
+                    const Preset& active_printer = preset_bundle->printers.get_selected_preset();
+                    if (active_printer.is_system && active_printer.vendor != nullptr) {
+                        active_vendor = active_printer.vendor->id;
+                        active_model = active_printer.config.opt_string("printer_model");
+                        if (const auto* diameters = active_printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+                            diameters != nullptr && !diameters->values.empty())
+                            active_nozzle = Slic3r::float_to_string_decimal_point(diameters->values.front());
+                    }
 
                     boost::thread prepare_thread = Slic3r::create_thread(
                         [this, selected_printers = std::move(selected_printers), enabled_vendors, enabled_filaments,
-                         request_sequence, send_result]() mutable {
+                         active_vendor, active_model, active_nozzle, request_sequence, send_result]() mutable {
                             try {
                                 ProfileFamilyLoader* loader = ProfileFamilyLoader::get_instance();
                                 loader->wait_until_loaded();
@@ -8934,7 +9295,8 @@ std::string GUI_App::handle_web_request(std::string cmd)
                                 loader->get_result(profile_json, machine_json, load_custom_from_bundle);
 
                                 DeviceAddPreparation prepared = prepare_device_add(std::move(selected_printers), std::move(profile_json),
-                                                                                  enabled_vendors, enabled_filaments);
+                                                                                  enabled_vendors, enabled_filaments,
+                                                                                  active_vendor, active_model, active_nozzle);
                                 if (!prepared.valid) {
                                     send_result(0);
                                     return;
@@ -9249,6 +9611,7 @@ std::string GUI_App::handle_web_request(std::string cmd)
                 update_mode();
 
                 load_current_presets();
+                mainframe->update_side_preset_ui();
                 delete m_appconfig_new;
                 m_appconfig_new = nullptr;
 
@@ -9344,6 +9707,125 @@ std::string GUI_App::handle_web_request(std::string cmd)
                 wxGetApp().CallAfter([this, strJS] { run_script(strJS.ToStdString()); });
             } else if (command_str.compare("get_machine_list") == 0) {
                 load_machine_preset_data();
+            } else if (command_str.compare("refresh_begin_guide_presets") == 0) {
+                const json request = json::parse(cmd);
+                const std::string region = request.at("region").get<std::string>();
+                const std::string request_sequence = request.value("sequence_id", std::string());
+                CallAfter([this, region, request_sequence] {
+                    if (g_app_exiting)
+                        return;
+                    g_begin_guide_refresh_sequences.push_back(request_sequence);
+                    auto send_result = [this](bool list_updated, bool cache_reloaded) {
+                        g_async_begin_guide_refresh_running = false;
+                        json response;
+                        response["command"] = "refresh_begin_guide_presets";
+                        response["data"]["list_updated"] = list_updated;
+                        response["data"]["cache_reloaded"] = cache_reloaded;
+                        auto sequences = std::move(g_begin_guide_refresh_sequences);
+                        g_begin_guide_refresh_sequences.clear();
+                        for (const auto& sequence : sequences) {
+                            response["sequence_id"] = sequence;
+                            run_script("handleStudioCmd(" + response.dump(-1, ' ', true) + ")");
+                        }
+                    };
+                    if (g_async_begin_guide_refresh_running.exchange(true)) {
+                        // Do not acknowledge readiness while another refresh is installing files.
+                        return;
+                    }
+                    app_config->set("region", region);
+                    update_publish_status();
+                    // Snapshot region-dependent app/agent state on the UI thread.
+                    const std::string base_url = get_cloud_api_url();
+                    const auto headers = get_extra_header();
+                    auto* loader = ProfileFamilyLoader::get_instance();
+                    std::thread([this, base_url, headers, loader, send_result] {
+                        bool list_updated = false;
+                        json packages = json::array();
+                        try {
+                            loader->wait_until_loaded();
+                            if (g_app_exiting) return;
+                            list_updated = MachineListDownloader::download_official_machine_list(base_url, headers, 2, 5);
+                            MaterialListDownloader::download_official_material_list(base_url, headers, 2, 5);
+                            if (g_app_exiting) return;
+                            const fs::path vendor_dir = fs::path(data_dir()) / "system" / "Creality";
+                            // As in check_machine_list(), install only missing machine presets.
+                            // Existing versions continue through the original update workflow.
+                            if (fs::exists(vendor_dir / "materialList.json")) {
+                                pt::ptree catalogue;
+                                pt::read_json((vendor_dir / "machineList.json").string(), catalogue);
+                                pt::ptree missing;
+                                for (const auto& item : catalogue.get_child("printerList")) {
+                                    const auto& printer = item.second;
+                                    const auto nozzles = update_package_nozzle_diameters(printer);
+                                    if (nozzles.empty()) continue;
+                                    const std::string model = update_package_printer_model(printer);
+                                    const std::string name = update_package_uses_bare_multi_extruder_name(printer) ?
+                                        model : model + " " + nozzles.front() + " nozzle";
+                                    if (!fs::exists(vendor_dir / "machine" / (name + ".json")))
+                                        missing.push_back(item);
+                                }
+                                const auto candidates = include_multi_extruder_update_candidates(missing, vendor_dir / "machineList.json");
+                                CurlConnectionPool pool(3);
+                                std::set<std::string> queued_urls;
+                                for (const auto& item : candidates) {
+                                    const auto& printer = item.second;
+                                    const std::string url = printer.get<std::string>("zipUrl", "");
+                                    const fs::path archive = downloaded_update_package_path(printer);
+                                    if (!archive.empty() && queued_urls.insert(url).second)
+                                        pool.addDownload(url, archive.string());
+                                    std::ostringstream buffer;
+                                    pt::write_json(buffer, printer, false);
+                                    packages.push_back(json::parse(buffer.str()));
+                                }
+                                if (!pool.performDownloads([] { return g_app_exiting.load(); }))
+                                    BOOST_LOG_TRIVIAL(warning) << "Begin guide: some preset packages were not downloaded";
+                                // Covers also perform HTTP requests. Fetch them here so
+                                // UpdateParamPackage does only local installation on the UI thread.
+                                for (const auto& item : candidates) {
+                                    if (g_app_exiting) return;
+                                    sync_printer_cover("Creality", update_package_printer_model(item.second),
+                                                       item.second.get<std::string>("thumbnail", ""));
+                                }
+                            }
+                        } catch (const std::exception& e) {
+                            BOOST_LOG_TRIVIAL(error) << "Begin guide preset download failed: " << e.what();
+                            packages = json::array();
+                        } catch (...) {
+                            BOOST_LOG_TRIVIAL(error) << "Begin guide preset download failed";
+                            packages = json::array();
+                        }
+                        if (g_app_exiting || wxTheApp == nullptr) return;
+                        wxTheApp->CallAfter([this, loader, list_updated, packages = std::move(packages), send_result] {
+                            if (g_app_exiting) return;
+                            // Installation touches app_config; keep it on the UI thread.
+                            // The internal marker skips all HTTP work in the existing handler.
+                            if (!packages.empty()) {
+                                json install;
+                                install["command"] = "update_preset_params";
+                                install["data"] = packages;
+                                install["_begin_guide_downloaded"] = true;
+                                install["_automatic_update"] = true;
+                                handle_web_request(install.dump());
+                            }
+                            std::thread([loader, list_updated, send_result] {
+                                bool cache_reloaded = false;
+                                try {
+                                    if (g_app_exiting) return;
+                                    loader->request_and_wait();
+                                    cache_reloaded = true;
+                                } catch (const std::exception& e) {
+                                    BOOST_LOG_TRIVIAL(error) << "Begin guide preset scan failed: " << e.what();
+                                } catch (...) {
+                                    BOOST_LOG_TRIVIAL(error) << "Begin guide preset scan failed";
+                                }
+                                if (g_app_exiting || wxTheApp == nullptr) return;
+                                wxTheApp->CallAfter([send_result, list_updated, cache_reloaded] {
+                                    if (!g_app_exiting) send_result(list_updated, cache_reloaded);
+                                });
+                            }).detach();
+                        });
+                    }).detach();
+                });
             } else if (command_str.compare("set_user_login_area") == 0) {
                 json        regionData = json::parse(strInput);
                 std::string region = regionData["region"];
@@ -10341,6 +10823,14 @@ void GUI_App::process_update_packages(const std::vector<PackageInfo>& updater_pa
     // Show progress dialog immediately when triggered by user
     if (by_user != 0 && show_tips) {
         CallAfter([this]() {
+            // A previous worker may still be unwinding after the user closed
+            // the dialog. Reopen the existing progress UI instead of resetting
+            // it and starting a second download attempt.
+            if (AppUpdater::getInstance().is_downloading()) {
+                if (g_update_progress_dlg)
+                    g_update_progress_dlg->Show();
+                return;
+            }
             if (!g_update_progress_dlg) {
                 g_update_progress_dlg = new AppUpdateProgressDialog(this->mainframe);
             }
@@ -10378,6 +10868,13 @@ void GUI_App::process_update_packages(const std::vector<PackageInfo>& updater_pa
                     g_update_progress_dlg->Hide();
                 }
             }, wxID_CANCEL);
+        }
+
+        if (AppUpdater::getInstance().is_downloading()) {
+            // Keep the existing worker and progress state. The caller may
+            // have reached this path after closing and reopening the dialog.
+            g_update_progress_dlg->Show();
+            return;
         }
         
         if (AppUpdater::getInstance().prepare_cached_hot_update(updater_packages, version, base_package_name, manual_url)) {
@@ -13013,6 +13510,124 @@ bool GUI_App::checked_tab(Tab* tab)
     return ret;
 }
 
+bool GUI_App::ensure_active_printer_filaments()
+{
+    if (app_config == nullptr || preset_bundle == nullptr)
+        return false;
+
+    const Preset& active_printer = preset_bundle->printers.get_selected_preset();
+    if (!active_printer.is_system || active_printer.vendor == nullptr)
+        return false;
+
+    const std::string model = active_printer.config.opt_string("printer_model");
+    const auto* diameters = active_printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+    if (model.empty() || diameters == nullptr || diameters->values.empty())
+        return false;
+
+    const std::string nozzle = Slic3r::float_to_string_decimal_point(diameters->values.front());
+    bool repaired_variant = false;
+    if (!app_config->get_variant(active_printer.vendor->id, model, nozzle)) {
+        app_config->set_variant(active_printer.vendor->id, model, nozzle, true);
+        for (Preset& printer : preset_bundle->printers)
+            printer.set_visible_from_appconfig(*app_config);
+        repaired_variant = true;
+    }
+
+    const PresetWithVendorProfile active_with_vendor =
+        preset_bundle->printers.get_preset_with_vendor_profile(active_printer);
+    bool has_compatible_filament = false;
+    if (app_config->has_section(AppConfig::SECTION_FILAMENTS)) {
+        for (const auto& installed : app_config->get_section(AppConfig::SECTION_FILAMENTS)) {
+            if (installed.second.empty())
+                continue;
+            Preset* filament = preset_bundle->filaments.find_preset(installed.first, false, true);
+            if (filament != nullptr && is_compatible_with_printer(
+                    preset_bundle->filaments.get_preset_with_vendor_profile(*filament), active_with_vendor)) {
+                has_compatible_filament = true;
+                break;
+            }
+        }
+    }
+
+    size_t restored_filaments = 0;
+    if (!has_compatible_filament) {
+        for (const Preset& filament : preset_bundle->filaments) {
+            if (filament.is_system && filament.vendor != nullptr && is_compatible_with_printer(
+                    preset_bundle->filaments.get_preset_with_vendor_profile(filament), active_with_vendor)) {
+                app_config->set(AppConfig::SECTION_FILAMENTS, filament.name, "true");
+                ++restored_filaments;
+            }
+        }
+        if (restored_filaments == 0) {
+            const auto* defaults = active_printer.config.option<ConfigOptionStrings>("default_filament_profile");
+            if (defaults != nullptr) {
+                for (const std::string& name : defaults->values) {
+                    if (preset_bundle->filaments.find_preset(name, false, true) != nullptr) {
+                        app_config->set(AppConfig::SECTION_FILAMENTS, name, "true");
+                        ++restored_filaments;
+                    }
+                }
+            }
+        }
+        if (restored_filaments > 0) {
+            for (Preset& filament : preset_bundle->filaments)
+                filament.set_visible_from_appconfig(*app_config);
+        }
+    }
+
+    if (!repaired_variant && restored_filaments == 0)
+        return false;
+
+    app_config->save();
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": repaired active printer configuration, vendor="
+                            << active_printer.vendor->id << ", model=" << model
+                            << ", nozzle=" << nozzle << ", variant=" << repaired_variant
+                            << ", filaments=" << restored_filaments;
+    return true;
+}
+
+void GUI_App::reload_updated_presets(bool project_boundary)
+{
+    if (!m_profile_reload_pending || m_is_closing || !mainframe || !preset_bundle || !plater())
+        return;
+    if (!project_boundary && (m_profile_reload_requires_project || plater()->is_background_process_slicing()))
+        return;
+    try {
+        const auto started = std::chrono::steady_clock::now();
+        // Load into a separate bundle. Failed loads and incompatible merges must
+        // leave the live project's presets and configuration intact.
+        PresetBundle updated(*preset_bundle);
+        AppConfig reload_config(*app_config);
+        updated.load_presets(reload_config, ForwardCompatibilitySubstitutionRule::EnableSilentDisableSystem);
+        std::string reason;
+        if (!preset_bundle->apply_profile_update(updated, reason)) {
+            if (!project_boundary) {
+                m_profile_reload_requires_project = true;
+                BOOST_LOG_TRIVIAL(info) << "Parameter profile reload deferred until project change: " << reason;
+                return;
+            }
+            // Called after the old project was reset and before kept edits or
+            // the incoming project's own presets are applied.
+            *preset_bundle = updated;
+            preset_bundle->calibrate_printer = nullptr;
+            preset_bundle->calibrate_filaments.clear();
+        }
+        // Batch preset controls while allowing the 3D canvas to keep painting.
+        wxWindowUpdateLocker sidebar_locker(&plater()->sidebar());
+        load_current_presets(false, false);
+        plater()->set_bed_shape();
+        plater()->update();
+        m_profile_reload_pending = false;
+        m_profile_reload_requires_project = false;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        BOOST_LOG_TRIVIAL(info) << "Parameter profile reload finished: elapsed_ms=" << elapsed;
+    } catch (const std::exception &error) {
+        m_profile_reload_requires_project = true;
+        BOOST_LOG_TRIVIAL(error) << "Parameter profile reload deferred: " << error.what();
+    }
+}
+
 // Update UI / Tabs to reflect changes in the currently loaded presets
 //BBS: add preset combo box re-activate logic
 void GUI_App::load_current_presets(bool active_preset_combox/*= false*/, bool check_printer_presets_ /*= true*/)
@@ -13021,6 +13636,11 @@ void GUI_App::load_current_presets(bool active_preset_combox/*= false*/, bool ch
     // and create physical printer from it, if any exists
     if (check_printer_presets_)
         check_printer_presets();
+
+    // Online parameter packages may add the active nozzle after AppConfig was
+    // created. Restore it before the preset tabs rebuild their combo boxes.
+    if (ensure_active_printer_filaments())
+        preset_bundle->update_compatible(PresetSelectCompatibleType::Always);
 
     PrinterTechnology printer_technology = preset_bundle->printers.get_edited_preset().printer_technology();
 	this->plater()->set_printer_technology(printer_technology);
@@ -13041,6 +13661,7 @@ void GUI_App::load_current_presets(bool active_preset_combox/*= false*/, bool ch
 		if (tab->supports_printer_technology(printer_technology)) {
             tab->request_page_tree_rebuild();
         }
+
 }
 
 static std::mutex mutex_delete_cache_presets;
@@ -13122,7 +13743,15 @@ void GUI_App::MacOpenURL(const wxString& url)
 {
     if (url.empty())
         return;
-    start_download(boost::nowide::narrow(url));
+
+    const std::string url_utf8 = boost::nowide::narrow(url);
+    if (!m_post_initialized || plater_ == nullptr) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": queue URL until GUI initialization completes";
+        init_params->input_files.emplace_back(url_utf8);
+        return;
+    }
+
+    start_download(url_utf8);
 }
 
 // wxWidgets override to get an event on open files.
@@ -13376,6 +14005,21 @@ void GUI_App::SaveProfile(json profileJson)
     if (!m_appconfig_new)
         return;
 
+    const Preset& active_printer = preset_bundle->printers.get_selected_preset();
+    if (active_printer.is_system && active_printer.vendor != nullptr) {
+        const std::string model = active_printer.config.opt_string("printer_model");
+        if (const auto* diameters = active_printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+            diameters != nullptr && !diameters->values.empty()) {
+            const std::string nozzle = Slic3r::float_to_string_decimal_point(diameters->values.front());
+            if (DeviceAddUtils::ensure_active_nozzle_selected(
+                    profileJson["model"], active_printer.vendor->id, model, nozzle)) {
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": kept active printer variant, vendor="
+                                        << active_printer.vendor->id << ", model=" << model
+                                        << ", nozzle=" << nozzle;
+            }
+        }
+    }
+
     app_config->set(std::string("firstguide"), "finish", "1");
 
     app_config->save();
@@ -13450,7 +14094,7 @@ bool GUI_App::apply_config(AppConfig* app_config, AppConfig* app_config_new, Pre
     for (const auto& it : enabled_vendors) {
         if (it.second.size() > 0) {
             auto vendor_file = vendor_dir / (it.first + ".json");
-            if (!fs::exists(vendor_file)) {
+            if (!fs::exists(vendor_file) || get_version_from_json(vendor_file.string()) == Semver()) {
                 install_bundles.emplace_back(it.first);
             }
         }

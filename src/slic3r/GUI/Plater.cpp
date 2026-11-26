@@ -194,6 +194,8 @@
 #include <wx/glcanvas.h> // Needs to be last because reasons :-/
 #include <libslic3r/miniz_extension.hpp>
 #include "WipeTowerDialog.hpp"
+#include "libslic3r/WipeTowerPlacement.hpp"
+#include "WipeTowerPreviewCache.hpp"
 #include "ObjColorDialog.hpp"
 
 #include "libslic3r/CustomGCode.hpp"
@@ -3096,8 +3098,6 @@ void Sidebar::jump_to_option(size_t selected)
 // BBS. Move logic from Plater::on_extruders_change() to Sidebar::on_filaments_change().
 void Sidebar::on_filaments_change(size_t num_filaments, int deleted_filament_id)
 {
-    p->m_cx_panel_filament_content->resetFilamentToCFS();
-
     auto* app_plater = wxGetApp().plater();
     bool skeleton_matrix_changed = false;
     if (wxGetApp().preset_bundle != nullptr && app_plater != nullptr) {
@@ -3836,14 +3836,7 @@ void Sidebar::show_SEMM_buttons(bool bshow)
 void Sidebar::show_auto_mapping(bool bshow) 
 {
     if (p->m_auto_mapping_btn) {
-        const DM::Device device_data = DM::DataCenter::Ins().get_current_device_data();
-        std::string selected_printer_model;
-        if (wxGetApp().preset_bundle != nullptr) {
-            selected_printer_model =
-                wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_string("printer_model");
-        }
-        const bool is_k3 = (device_data.valid && device_data.model == "F039") || selected_printer_model == "Creality K3";
-        p->m_auto_mapping_btn->Show(bshow && !is_k3);
+        p->m_auto_mapping_btn->Show(bshow);
         //Layout();
     }
 }
@@ -6399,6 +6392,18 @@ struct Plater::priv
     PlaterWorker<BoostThreadWorker> m_worker;
     BoostThreadWorker               m_pathological_probe_worker;
     EventGuard                      m_pathological_probe_idle_evt;
+    BoostThreadWorker               m_tower_preview_worker{nullptr, "tower_preview"};
+    WipeTowerPreviewCache           m_tower_previews{m_tower_preview_worker};
+    wxTimer                         m_tower_preview_timer;
+    ObjectID                        m_preview_model_id;
+    bool                            m_refresh_tower_preview = false;
+    ObjectID                        m_tower_validation_plate;
+    bool                            m_tower_stopped_process = false;
+    std::function<void()>           m_after_tower_preview;
+    ObjectID                        m_tower_action_model;
+    ObjectID                        m_tower_action_plate;
+    bool                            m_tower_belt_prepared = false;
+    bool                            m_tower_placement_pending = false;
     uint64_t                        m_pathological_probe_generation{0};
     uint64_t                        m_pathological_repair_consumed_session{0};
     SLAImportDialog*                m_sla_import_dlg;
@@ -6699,10 +6704,31 @@ struct Plater::priv
         UPDATE_BACKGROUND_PROCESS_FORCE_EXPORT = 16,
         // Preflight did not validate the final grouping; never start a slicing task.
         UPDATE_BACKGROUND_PROCESS_MAPPING_PENDING = 32,
+        UPDATE_BACKGROUND_PROCESS_TOWER_PENDING = 64,
     };
     bool m_support_validation_before_mapping = false;
     // returns bit mask of UpdateBackgroundProcessReturnState
     unsigned int update_background_process(bool force_validation = false, bool postpone_error_messages = false, bool switch_print = true);
+    WipeTowerPreviewCache::Result request_tower_preview(const PartPlate& plate, WipeTowerPreviewCache::Use use, WipeTowerPreviewInput input);
+    void on_tower_preview_timer();
+    void defer_tower_action(std::function<void()> action);
+    std::optional<StringObjectException> try_validate_background(StringObjectException& warning, Polygons& polygons,
+        std::vector<std::pair<Polygon, float>>& height_polygons, bool before_mapping, bool& preview_failed);
+    bool cancel_tower_action();
+    bool await_tower_scene(std::function<void()> action);
+    void next_plate_slice_failed();
+    bool update_wipe_tower_placement(bool& current_plate_pending);
+    void set_wipe_tower_rotation(double angle);
+    struct TowerPlacementState {
+        ObjectID plate_id;
+        Vec3d origin = Vec3d::Zero();
+        WipeTowerPlacementObservation observation;
+        std::optional<WipeTowerPose> loaded_pose;
+        std::shared_ptr<LoadedTowerPlacement> search;
+    };
+    std::map<int, TowerPlacementState> m_tower_placement_states;
+    ObjectID m_tower_placement_model_id;
+    bool m_suppress_tower_reposition = false;
     // Restart background processing thread based on a bitmask of UpdateBackgroundProcessReturnState.
     bool restart_background_process(unsigned int state);
     // returns bit mask of UpdateBackgroundProcessReturnState
@@ -6733,6 +6759,8 @@ struct Plater::priv
     void on_slicing_update(SlicingStatusEvent&);
     void on_slicing_completed(wxCommandEvent&);
     void on_process_completed(SlicingProcessCompletedEvent&);
+    void show_no_tower_external_flush_warning(bool all_plates, int sliced_plate_index);
+    std::map<int, size_t> m_no_tower_flush_warning_timestamps;
     void on_pathological_gcode_ready(wxCommandEvent&);
     void on_pathological_probe_repair(wxCommandEvent&);
     void show_pathological_probe_notification(int plate_index, bool user_selected);
@@ -6752,7 +6780,8 @@ struct Plater::priv
     // Displays dialog window with list of warnings.
     // Returns true if user clicks OK.
     // Returns true if current_warnings vector is empty without showning the dialog
-    bool warnings_dialog(int plate_index = PLATE_ALL_IDX);
+    // With show_dialog=false, reject matching warnings without opening a modal.
+    bool warnings_dialog(int plate_index = PLATE_ALL_IDX, bool show_dialog = true);
 
     void on_action_printer(SimpleEvent&);
     void on_action_add(SimpleEvent&);
@@ -7056,6 +7085,9 @@ Plater::priv::priv(Plater* q, MainFrame* main_frame)
         "extruder_clearance_radius", "extruder_clearance_height_to_lid", "extruder_clearance_height_to_rod",
 		"nozzle_height","skirt_type", "skirt_loops", "skirt_speed","min_skirt_length", "skirt_distance",
         "brim_width", "brim_object_gap", "brim_type", "nozzle_diameter", "single_extruder_multi_material", "preferred_orientation", "enable_prime_tower", "wipe_tower_x", "wipe_tower_y",
+        // Keep tower geometry options in the scene config so edits schedule a preview rebuild.
+        "prime_tower_enhance_type", "prime_tower_corner_rib_length", "prime_tower_fillet_wall",
+        "wipe_tower_no_sparse_layers", "wipe_tower_extra_interlayer_wipe_layers",
         "prime_tower_width", "prime_tower_brim_width", "prime_volume", "flush_into_solid_skeleton", "prime_tower_rib_wall", "prime_tower_enable_framework","prime_tower_skip_points",
         "extruder_colour", "filament_colour", "material_colour", "printable_height", "printer_model", "printer_technology",
         // These values are necessary to construct SlicingParameters by the Canvas3D variable layer height editor.
@@ -7065,7 +7097,7 @@ Plater::priv::priv(Plater* q, MainFrame* main_frame)
         "enable_support", "support_filament", "support_interface_filament",
         "support_top_z_distance", "support_bottom_z_distance", "raft_layers",
         "wipe_tower_rotation_angle", "wipe_tower_cone_angle", "wipe_tower_extra_spacing", "prime_tower_start_ironing",
-        "prime_tower_start_offset", "wipe_tower_extra_flow", "wipe_tower_max_purge_speed",
+        "prime_tower_start_offset", "prime_tower_toolchange_at_start", "wipe_tower_extra_flow", "wipe_tower_max_purge_speed",
         "wipe_tower_filament","best_object_pos","prime_tower_rib_wall"
         }))
     , sidebar(new Sidebar(q))
@@ -7124,6 +7156,16 @@ Plater::priv::priv(Plater* q, MainFrame* main_frame)
     // BBS: to be checked. Not follow patch.
     background_process.set_thumbnail_cb(
         [this](const ThumbnailsParams& params) { return this->generate_thumbnails(params, Camera::EType::Ortho); });
+    background_process.set_plate_object_bitmap_cb(
+        [this](const PlateObjectBitmapParams& params) {
+            PlateObjectBitmapData data;
+            const ThumbnailsParams thumbnail_params = {{}, false, true, false, true, params.plate_id, params.instances};
+            this->generate_thumbnail(data.top, params.width, params.height, thumbnail_params,
+                Camera::EType::Ortho, true, false);
+            this->generate_thumbnail(data.pick, params.width, params.height, thumbnail_params,
+                Camera::EType::Ortho, true, true);
+            return data;
+        });
     background_process.set_slicing_completed_event(EVT_SLICING_COMPLETED);
     background_process.set_finished_event(EVT_PROCESS_COMPLETED);
     background_process.set_export_began_event(EVT_EXPORT_BEGAN);
@@ -7186,7 +7228,9 @@ Plater::priv::priv(Plater* q, MainFrame* main_frame)
     this->q->Bind(wxEVT_TIMER, [this](wxTimerEvent& evt) {
         if (!this->suppressed_backround_processing_update)
             this->update_restart_background_process(false, false);
-    });
+    }, this->background_process_timer.GetId());
+    m_tower_preview_timer.SetOwner(q);
+    q->Bind(wxEVT_TIMER, [this](wxTimerEvent&) { on_tower_preview_timer(); }, m_tower_preview_timer.GetId());
 
     update();
 
@@ -7554,15 +7598,11 @@ Plater::priv::priv(Plater* q, MainFrame* main_frame)
 
     // Load the 3DConnexion device database.
     mouse3d_controller.load_config(*wxGetApp().app_config);
-    // Start the background thread to detect and connect to a HID device (Windows and Linux).
-    // Connect to a 3DConnextion driver (OSX).
     mouse3d_controller.init();
 #ifdef _WIN32
-    // Register an USB HID (Human Interface Device) attach event. evt contains Win32 path to the USB device containing VID, PID and other info.
-    // This event wakes up the Mouse3DController's background thread to enumerate HID devices, if the VID of the callback event
-    // is one of the 3D Mouse vendors (3DConnexion or Logitech).
+    // Apply Windows HID arrival and removal notifications on the UI thread.
     this->q->Bind(EVT_HID_DEVICE_ATTACHED, [this](HIDDeviceAttachedEvent& evt) { mouse3d_controller.device_attached(evt.data); });
-    this->q->Bind(EVT_HID_DEVICE_DETACHED, [this](HIDDeviceAttachedEvent& evt) { mouse3d_controller.device_detached(evt.data); });
+    this->q->Bind(EVT_HID_DEVICE_DETACHED, [this](HIDDeviceDetachedEvent& evt) { mouse3d_controller.device_detached(evt.data); });
 #endif /* _WIN32 */
     // notification_manager = new NotificationManager(this->q);
 
@@ -7752,6 +7792,9 @@ Plater::priv::~priv()
     if (s_gui_open_timing.active)
         end_gui_open_without_frame(s_gui_open_timing.request_id, "incomplete", "plater_destroyed");
 
+    m_tower_preview_timer.Stop();
+    m_after_tower_preview = {};
+    m_tower_previews.clear();
     cancel_pathological_probe();
     if (config != nullptr)
         delete config;
@@ -7928,7 +7971,23 @@ void Plater::priv::select_view_3D(const std::string& name, bool no_slice)
 
         Model::setExtruderParams(config, numExtruders);
         Model::setPrintSpeedTable(config, print_config);
-        set_current_panel(preview, no_slice);
+        // Finish showing and thawing Preview before opening a modal grouping dialog.
+        set_current_panel(preview, true);
+        if (!no_slice) {
+            q->CallAfter([this] {
+                if (current_panel != preview)
+                    return;
+
+                PartPlate* current_plate = partplate_list.get_curr_plate();
+                if (current_plate != nullptr && !current_plate->is_slice_result_valid() &&
+                    !sidebar->prepare_filament_nozzle_mapping_for_slice(false, false))
+                    return;
+
+                // The modal dialog dispatches events, including view changes.
+                if (current_panel == preview)
+                    set_current_panel(preview, false);
+            });
+        }
     } else if (name == "Assemble") {
         BOOST_LOG_TRIVIAL(info) << "select assemble view";
         set_current_panel(assemble_view, no_slice);
@@ -7944,11 +8003,6 @@ void Plater::priv::select_view_3D(const std::string& name, bool no_slice)
 void Plater::priv::select_next_view_3D()
 {
     if (current_panel == view3D) {
-        PartPlate* current_plate = partplate_list.get_curr_plate();
-        if (current_plate != nullptr && !current_plate->is_slice_result_valid() &&
-            !sidebar->prepare_filament_nozzle_mapping_for_slice(false, false))
-            return;
-
         wxGetApp().mainframe->select_tab(size_t(MainFrame::tpPreview));
         wxGetApp().mainframe->m_topbar->SetSelection(size_t(MainFrame::tpPreview));
     } else if (current_panel == preview) {
@@ -8288,7 +8342,9 @@ void Plater::priv::update_easy_mode_ai_layout()
     const bool is_easy_mode = wxGetApp().easy_mode();
     const bool should_show_embedded_ai = is_easy_mode && easy_mode_ai_dock_enabled();
     const bool mode_changed = !m_easy_ai_layout_initialized || m_last_easy_mode_state != is_easy_mode;
-
+    // Page entry is a native UI event; do not wait for the chat WebView bootstrap.
+    if (mode_changed && is_easy_mode)
+        wxGetApp().track_event("ai_assistant_page_view", "{}");
     if (should_show_embedded_ai) {
         ensure_embedded_ai_chat_panel();
         if (m_embedded_ai_chat_panel != nullptr && !m_embedded_ai_chat_panel->IsShown())
@@ -8446,6 +8502,14 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
 
     bool load_model     = strategy & LoadStrategy::LoadModel;
     bool load_config    = strategy & LoadStrategy::LoadConfig;
+    const bool previous_tower_suppression = m_suppress_tower_reposition;
+    m_suppress_tower_reposition |= load_config;
+    if (load_config)
+        m_tower_placement_states.clear();
+    ScopeGuard restore_tower_placement([this, previous_tower_suppression] {
+        m_suppress_tower_reposition = previous_tower_suppression;
+    });
+    bool loaded_project_layout = false;
     bool imperial_units = strategy & LoadStrategy::ImperialUnits;
     bool silence        = strategy & LoadStrategy::Silence;
     bool imported_filament_mapping_pending = false;
@@ -9357,6 +9421,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                             q->on_filaments_change(preset_bundle->filament_presets.size());
                             preset_bundle->update_filament_presets = true;
                             is_project_file = true;
+                            loaded_project_layout = load_model;
 
 
                             // BBS: rewrite wipe tower pos stored in 3mf file , the code above should be seriously reconsidered
@@ -9369,7 +9434,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                                     *wipe_tower_x = *file_wipe_tower_x;
                                 if (file_wipe_tower_y)
                                     *wipe_tower_y = *file_wipe_tower_y;
-                                if (wipe_tower_rotation_angle)
+                                if (wipe_tower_rotation_angle && file_wipe_tower_rotation_angle)
                                     *wipe_tower_rotation_angle = *file_wipe_tower_rotation_angle;
                             }
                         }
@@ -10086,6 +10151,26 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         if (!mapping_error.empty())
             BOOST_LOG_TRIVIAL(warning) << "Failed to initialize filament nozzle mapping: " << mapping_error;
     }
+    if (loaded_project_layout && !obj_idxs.empty() && printer_technology == ptFFF && !q->only_gcode_mode()) {
+        // Remember this exact pose until the asynchronous footprint is ready. A
+        // later manual move, plate replacement or undo takes precedence.
+        const auto& project = wxGetApp().preset_bundle->project_config;
+        const auto* xs = project.option<ConfigOptionFloats>("wipe_tower_x");
+        const auto* ys = project.option<ConfigOptionFloats>("wipe_tower_y");
+        if (xs && ys && !xs->values.empty() && !ys->values.empty()) {
+            m_tower_placement_model_id = model.id();
+            const double angle = wxGetApp().preset_bundle->full_config().opt_float("wipe_tower_rotation_angle");
+            for (int id = 0; id < partplate_list.get_plate_count(); ++id) {
+                PartPlate* plate = partplate_list.get_plate(id);
+                auto& state = m_tower_placement_states[id];
+                state.plate_id = plate->id();
+                state.origin = plate->get_origin();
+                const auto* override_angle = plate->config()->option<ConfigOptionFloat>("wipe_tower_rotation_angle");
+                state.loaded_pose = WipeTowerPose{Point::new_scale(xs->get_at(id), ys->get_at(id)), override_angle ? override_angle->value : angle};
+            }
+            schedule_background_process();
+        }
+    }
     return obj_idxs;
 }
 
@@ -10486,7 +10571,7 @@ bool Plater::priv::run_textured_mesh_import_dialog(Slic3r::Model&           load
         return false;
     }
 
-    auto painted       = dlg.get_painted_mesh();
+    auto painted       = dlg.take_painted_mesh();
     auto final_matches = dlg.get_matches();
 
     if (painted.face_colors.empty() || final_matches.empty()) {
@@ -11086,6 +11171,11 @@ void Plater::priv::delete_all_objects_from_model()
 
 void Plater::priv::reset(bool apply_presets_change)
 {
+    cancel_tower_action();
+    m_refresh_tower_preview = false;
+    m_tower_validation_plate = {};
+    m_tower_stopped_process = false;
+    m_tower_previews.clear();
     Plater::TakeSnapshot snapshot(q, "Reset Project", UndoRedo::SnapshotType::ProjectSeparator);
 
     clear_warnings();
@@ -11133,6 +11223,7 @@ void Plater::priv::reset(bool apply_presets_change)
 
     // BBS: reset all project embedded presets
     wxGetApp().preset_bundle->reset_project_embedded_presets();
+    wxGetApp().reload_updated_presets(true);
     if (apply_presets_change)
         wxGetApp().apply_keeped_preset_modifications();
     else
@@ -11330,7 +11421,7 @@ void Plater::priv::split_object()
     wxBusyCursor    wait;
     ModelObjectPtrs new_objects;
     current_model_object->split(&new_objects);
-    if (new_objects.size() == 1)
+    if (new_objects.size() <= 1)
         // #ysFIXME use notification
         Slic3r::GUI::warning_catcher(q, _L("The selected object couldn't be split."));
     else {
@@ -11340,6 +11431,27 @@ void Plater::priv::split_object()
         //    notification_manager->push_notification(NotificationType::CustomNotification,
         //        NotificationManager::NotificationLevel::PrintInfoNotificationLevel,
         //        _u8L("All non-solid parts (modifiers) were deleted"));
+
+        const bool has_floating_part = std::any_of(new_objects.begin(), new_objects.end(), [](const ModelObject* object) {
+            for (size_t i = 0; i < object->instances.size(); ++i)
+                if (object->instances[i]->auto_drop && object->get_instance_min_z(i) >= SINKING_MIN_Z_THRESHOLD)
+                    return true;
+            return false;
+        });
+        if (has_floating_part) {
+            MessageDialog dlg(q, _L("Disable Auto-Drop to preserve Z positioning?"), _L("Object with floating parts was detected"),
+                              wxICON_QUESTION | wxYES_NO);
+            if (dlg.ShowModal() == wxID_YES) {
+                for (ModelObject* object : new_objects) {
+                    for (size_t i = 0; i < object->instances.size(); ++i) {
+                        object->instances[i]->auto_drop = false;
+                        const double min_z = object->get_instance_min_z(i);
+                        if (min_z < 0.0)
+                            object->translate_instance(i, Vec3d(0.0, 0.0, -min_z));
+                    }
+                }
+            }
+        }
 
         Plater::TakeSnapshot snapshot(q, "Split to Objects");
 
@@ -11509,6 +11621,260 @@ static bool support_validation_waits_for_filament_grouping()
     return enabled != nullptr && enabled->value && bundle->has_mixed_selected_nozzle_variants();
 }
 
+WipeTowerPreviewCache::Result Plater::priv::request_tower_preview(const PartPlate& plate, WipeTowerPreviewCache::Use use, WipeTowerPreviewInput input)
+{
+    if (m_preview_model_id != model.id()) {
+        cancel_tower_action();
+        m_tower_previews.clear();
+        m_preview_model_id = model.id();
+    }
+    auto result = m_tower_previews.request(plate.get_index(), plate.id(), use, std::move(input));
+    if (!result.ready && !m_tower_preview_timer.IsRunning())
+        m_tower_preview_timer.Start(33);
+    return result;
+}
+
+void Plater::priv::defer_tower_action(std::function<void()> action)
+{
+    cancel_tower_action();
+    m_tower_action_model = model.id();
+    m_tower_action_plate = partplate_list.get_curr_plate()->id();
+    m_after_tower_preview = std::move(action);
+    if (!m_tower_preview_timer.IsRunning())
+        m_tower_preview_timer.Start(33);
+}
+
+std::optional<StringObjectException> Plater::priv::try_validate_background(StringObjectException& warning, Polygons& polygons,
+    std::vector<std::pair<Polygon, float>>& height_polygons, bool before_mapping, bool& preview_failed)
+{
+    std::exception_ptr failure;
+    auto validation = background_process.try_validate(&warning, &polygons, &height_polygons, before_mapping,
+        [this, &failure](WipeTowerPreviewInput input) {
+            auto result = request_tower_preview(*background_process.get_current_plate(), WipeTowerPreviewCache::Use::Validation, std::move(input));
+            failure = result.error;
+            return result.ready && !failure ? result.preview : nullptr;
+        });
+    if (failure) {
+        preview_failed = true;
+        try { std::rethrow_exception(failure); }
+        catch (const std::exception& e) { return StringObjectException{e.what()}; }
+        catch (...) { return StringObjectException{L("Failed to generate the wipe tower.")}; }
+    }
+    return validation;
+}
+
+bool Plater::priv::await_tower_scene(std::function<void()> action)
+{
+    if (m_tower_preview_worker.is_idle() && !m_refresh_tower_preview)
+        return false;
+    defer_tower_action(std::move(action));
+    return true;
+}
+
+bool Plater::priv::cancel_tower_action()
+{
+    if (!m_after_tower_preview)
+        return false;
+    m_after_tower_preview = {};
+    if (std::exchange(m_tower_belt_prepared, false) && m_tower_action_model == model.id())
+        restore_belt_transformation();
+    m_waiting_for_first_slice_progress = false;
+    if (m_slice_all && m_is_slicing && !background_process.running()) {
+        m_is_slicing = false;
+        m_slice_all = false;
+        q->SetDropTarget(new PlaterDropTarget(*main_frame, *q));
+    }
+    return true;
+}
+
+void Plater::priv::on_tower_preview_timer()
+{
+    m_tower_preview_worker.process_events();
+    m_refresh_tower_preview |= m_tower_previews.take_changed() ||
+        ((m_tower_placement_pending || m_after_tower_preview) && m_tower_preview_worker.is_idle());
+    if (m_refresh_tower_preview && !g_model_import_in_progress && !suppressed_backround_processing_update &&
+        !view3D->get_canvas3d()->is_dragging() && !view3D->get_canvas3d()->is_mouse_dragging()) {
+        m_refresh_tower_preview = false;
+        if (m_after_tower_preview && (m_tower_action_model != model.id() || m_tower_action_plate != partplate_list.get_curr_plate()->id()))
+            cancel_tower_action();
+        auto resume = std::exchange(m_after_tower_preview, {});
+        if (!resume && (m_tower_validation_plate.valid() || m_tower_placement_pending)) {
+            update_restart_background_process(true, q->is_preview_shown());
+        } else {
+            view3D->reload_scene(false);
+            if (q->is_preview_shown())
+                preview->reload_print();
+            if (resume)
+                resume();
+        }
+    }
+    if (!m_refresh_tower_preview && !m_after_tower_preview && m_tower_preview_worker.is_idle())
+        m_tower_preview_timer.Stop();
+}
+
+void Plater::priv::set_wipe_tower_rotation(double angle)
+{
+    auto& bundle = *wxGetApp().preset_bundle;
+    bundle.prints.get_edited_preset().config.option<ConfigOptionFloat>("wipe_tower_rotation_angle", true)->value = angle;
+    if (auto* project_angle = bundle.project_config.option<ConfigOptionFloat>("wipe_tower_rotation_angle"))
+        project_angle->value = angle;
+    config->set_key_value("wipe_tower_rotation_angle", new ConfigOptionFloat(angle));
+    if (auto* tab = wxGetApp().get_tab(Preset::TYPE_PRINT)) {
+        tab->update_dirty();
+        tab->reload_config();
+    }
+}
+
+bool Plater::priv::update_wipe_tower_placement(bool& current_plate_pending)
+{
+    m_tower_placement_pending = false;
+    if (m_suppress_tower_reposition || g_model_import_in_progress || printer_technology != ptFFF || q->only_gcode_mode()) {
+        m_tower_placement_states.clear();
+        return false;
+    }
+    if (m_tower_placement_model_id != model.id()) {
+        m_tower_placement_states.clear();
+        m_tower_placement_model_id = model.id();
+    }
+    const DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
+    auto& project = wxGetApp().preset_bundle->project_config;
+    auto* xs = project.option<ConfigOptionFloats>("wipe_tower_x", true);
+    auto* ys = project.option<ConfigOptionFloats>("wipe_tower_y", true);
+    bool moved = false;
+    bool finished_search = false;
+    for (int id = 0; id < partplate_list.get_plate_count(); ++id) {
+        PartPlate* plate = partplate_list.get_plate(id);
+        const Vec3d origin = plate->get_origin();
+        auto& state = m_tower_placement_states[id];
+        if (state.plate_id != plate->id() || state.origin != origin) {
+            state = TowerPlacementState{};
+            state.plate_id = plate->id();
+            state.origin = origin;
+        }
+        DynamicPrintConfig merged = full_config;
+        merged.apply(*plate->config());
+        const double angle = merged.opt_float("wipe_tower_rotation_angle");
+        const Point anchor = Point::new_scale(xs->get_at(id), ys->get_at(id));
+        if (state.loaded_pose && (state.loaded_pose->anchor != anchor || state.loaded_pose->rotation_degrees != angle || plate->is_locked())) {
+            state.loaded_pose.reset();
+            state.search.reset();
+        }
+        auto mark_pending = [&] {
+            m_tower_placement_pending = true;
+            current_plate_pending |= plate == background_process.get_current_plate();
+        };
+        std::shared_ptr<const WipeTowerPreview> preview;
+        Polygon footprint;
+        if (merged.opt_bool("enable_prime_tower") && plate->printable_instance_size() > 0 &&
+            (plate->get_real_print_seq() != PrintSequence::ByObject || plate->printable_instance_size() == 1)) {
+            // A zero count asks the estimator to resolve only this plate's used
+            // physical filaments. Unused slots must not grow or move the tower.
+            const auto result = request_tower_preview(*plate, WipeTowerPreviewCache::Use::Placement, plate->wipe_tower_preview_input(merged));
+            if (!result.ready) {
+                mark_pending();
+                continue; // Preserve the last observation until the new shape is available.
+            }
+            if (result.error)
+                continue;
+            preview = result.preview;
+            footprint = preview->footprint(angle);
+        }
+        const bool shape_changed = state.observation.observe(footprint, anchor);
+        if (footprint.empty() || plate->is_locked()) {
+            state.loaded_pose.reset();
+            state.search.reset();
+            continue;
+        }
+        if (!state.loaded_pose && !shape_changed)
+            continue;
+        Polygon bed;
+        for (const Vec2d& point : plate->get_shape())
+            bed.points.push_back(Point::new_scale(point.x() - origin.x(), point.y() - origin.y()));
+        if (bed.empty())
+            continue;
+        if (state.loaded_pose) {
+            Polygon placed = footprint;
+            placed.translate(anchor);
+            // A nominally in-bounds tower may grow past the edge during timed purges.
+            const auto& times = merged.option<ConfigOptionFloats>("filament_pre_flush_tower_time")->values;
+            if (diff(placed, bed).empty() && std::none_of(times.begin(), times.end(), [](double t) { return t > 0.; })) {
+                state.loaded_pose.reset();
+                state.search.reset();
+                continue;
+            }
+        }
+        Polygons obstacles;
+        const Point plate_offset = Point::new_scale(origin.x(), origin.y());
+        const auto plate_bounds = plate->get_bounding_box_crd();
+        for (ModelObject* object : model.objects) {
+            for (ModelInstance* instance : object->instances) {
+                auto ap = get_instance_arrange_poly(instance, merged);
+                auto shape = ap.transformed_poly();
+                if (!plate_bounds.overlap(get_extents(shape)))
+                    continue;
+                shape.translate(-plate_offset.x(), -plate_offset.y());
+                auto inflated = offset(shape, scaled(std::max(0., ap.brim_width)));
+                append(obstacles, inflated);
+            }
+        }
+        for (const auto& excluded : plate->get_exclude_areas()) {
+            const Point low = Point::new_scale(excluded.min.x() - origin.x(), excluded.min.y() - origin.y());
+            const Point high = Point::new_scale(excluded.max.x() - origin.x(), excluded.max.y() - origin.y());
+            obstacles.emplace_back(Points{low, Point(high.x(), low.y()), high, Point(low.x(), high.y())});
+        }
+        std::optional<WipeTowerPose> pose;
+        if (state.loaded_pose) {
+            // Only a single plate may change the shared process rotation. Recheck
+            // the geometry and obstacles before publishing an asynchronous result.
+            const bool allow_rotation = partplate_list.get_plate_count() == 1;
+            auto& search = state.search;
+            if (!search || search->preview != preview || search->bed != bed || search->obstacles != obstacles || search->allow_rotation != allow_rotation) {
+                search = std::make_shared<LoadedTowerPlacement>();
+                search->preview = preview;
+                search->bed = std::move(bed);
+                search->obstacles = std::move(obstacles);
+                search->allow_rotation = allow_rotation;
+                LoadedTowerPlacement::schedule(m_tower_preview_worker, search, plate->wipe_tower_preview_input(merged), *state.loaded_pose);
+                if (!m_tower_preview_timer.IsRunning())
+                    m_tower_preview_timer.Start(33);
+            }
+            if (!search->ready) {
+                mark_pending();
+                continue;
+            }
+            pose = search->pose;
+            finished_search = true;
+            state.loaded_pose.reset();
+            search.reset();
+        } else if (auto position = nearest_wipe_tower_position(footprint, bed, obstacles, anchor))
+            pose = WipeTowerPose{*position, angle};
+
+        if (!pose || (pose->anchor == anchor && pose->rotation_degrees == angle))
+            continue;
+        if (!moved)
+            take_snapshot(_u8L("Move"));
+        ConfigOptionFloat x(unscale<double>(pose->anchor.x()));
+        ConfigOptionFloat y(unscale<double>(pose->anchor.y()));
+        xs->set_at(&x, id, 0);
+        ys->set_at(&y, id, 0);
+        if (pose->rotation_degrees != angle) {
+            if (auto* override_angle = plate->config()->option<ConfigOptionFloat>("wipe_tower_rotation_angle"))
+                override_angle->value = pose->rotation_degrees;
+            set_wipe_tower_rotation(pose->rotation_degrees);
+            footprint = preview->footprint(pose->rotation_degrees);
+        }
+        state.observation.observe(footprint, pose->anchor);
+        plate->update_slice_result_valid_state(false);
+        moved = true;
+    }
+    if (moved) {
+        config->set_key_value("wipe_tower_x", xs->clone());
+        config->set_key_value("wipe_tower_y", ys->clone());
+        update_project_dirty_from_presets();
+    }
+    return moved || finished_search;
+}
+
 unsigned int Plater::priv::update_background_process(bool force_validation, bool postpone_error_messages, bool switch_print)
 {
     // bitmap of enum UpdateBackgroundProcessReturnState
@@ -11565,6 +11931,9 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
     Print::ApplyStatus invalidated;
 
     const auto apply_started_at = std::chrono::steady_clock::now();
+    bool placement_pending = false;
+    if (update_wipe_tower_placement(placement_pending))
+        return_state |= UPDATE_BACKGROUND_PROCESS_REFRESH_SCENE;
     invalidated = background_process.apply(this->model, wxGetApp().preset_bundle->full_config());
     if (m_waiting_for_first_slice_progress) {
         BOOST_LOG_TRIVIAL(warning) << "[SLICE_PREFLIGHT_TIMING] stage=BACKGROUND_APPLY elapsed_ms="
@@ -11617,7 +11986,12 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         }
     }
 
-    if ((invalidated != Print::APPLY_STATUS_UNCHANGED || force_validation || validation_phase_changed) && !background_process.empty()) {
+    const ObjectID previous_plate = std::exchange(m_tower_validation_plate, {});
+    const PartPlate* validating_plate = background_process.get_current_plate();
+    const bool deferred_validation = previous_plate.valid() && validating_plate && previous_plate == validating_plate->id();
+    const bool previously_stopped = std::exchange(m_tower_stopped_process, false);
+    was_running |= deferred_validation && previously_stopped;
+    if ((invalidated != Print::APPLY_STATUS_UNCHANGED || force_validation || validation_phase_changed || deferred_validation || placement_pending) && !background_process.empty()) {
         // The delayed error message is no more valid.
         delayed_error_message.clear();
         // The state of the Print changed, and it is non-zero. Let's validate it and give the user feedback on errors.
@@ -11628,7 +12002,14 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         Polygons                               polygons;
         std::vector<std::pair<Polygon, float>> height_polygons;
         const auto                             validate_started_at = std::chrono::steady_clock::now();
-        StringObjectException                  err = background_process.validate(&warning, &polygons, &height_polygons, before_filament_mapping);
+        bool preview_failed = false;
+        auto validation = try_validate_background(warning, polygons, height_polygons, before_filament_mapping, preview_failed);
+        if (placement_pending || !validation) {
+            m_tower_validation_plate = background_process.get_current_plate()->id();
+            m_tower_stopped_process = was_running && !background_process.running();
+            return return_state | UPDATE_BACKGROUND_PROCESS_TOWER_PENDING;
+        }
+        StringObjectException& err = *validation;
         if (m_waiting_for_first_slice_progress) {
             BOOST_LOG_TRIVIAL(warning) << "[SLICE_PREFLIGHT_TIMING] stage=BACKGROUND_VALIDATE elapsed_ms="
                                        << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - validate_started_at).count();
@@ -11660,7 +12041,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             this->partplate_list.get_curr_plate()->set_validate_error_message("");  // Clear error message
             notification_manager->set_all_slicing_errors_gray(true);
             notification_manager->close_notification_of_type(NotificationType::ValidateError);
-            if (invalidated != Print::APPLY_STATUS_UNCHANGED && background_processing_enabled())
+            if ((invalidated != Print::APPLY_STATUS_UNCHANGED || deferred_validation) && background_processing_enabled())
                 return_state |= UPDATE_BACKGROUND_PROCESS_RESTART;
 
             // Pass a warning from validation and either show a notification,
@@ -11680,15 +12061,14 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             // StringObjectException tmp4{
             //    L("Different nozzle diameters and different filament diameters is not allowed when prime tower is enabled.")};
             // bool tmp5 = err.string == tmp4.string;
-            if (is_F031 && err.type != STRING_EXCEPT_PROCESS_PARAMETER_MUTEX /* &&
-                err.string ==
-                    L("Different nozzle diameters and different filament diameters is not allowed when prime tower is enabled.")*/)
+            if (is_F031 && !preview_failed && err.type != STRING_EXCEPT_PROCESS_PARAMETER_MUTEX &&
+                err.type != STRING_EXCEPT_PRIME_TOWER_OUTSIDE_PLATE)
             {
                 this->partplate_list.get_curr_plate()->update_apply_result_invalid(false);
                 this->partplate_list.get_curr_plate()->set_validate_error_message("");  // Clear error message
                 notification_manager->set_all_slicing_errors_gray(true);
                 notification_manager->close_notification_of_type(NotificationType::ValidateError);
-                if (invalidated != Print::APPLY_STATUS_UNCHANGED && background_processing_enabled())
+                if ((invalidated != Print::APPLY_STATUS_UNCHANGED || deferred_validation) && background_processing_enabled())
                     return_state |= UPDATE_BACKGROUND_PROCESS_RESTART;
 
                 notification_manager->push_validate_warning_notification(err);
@@ -11726,7 +12106,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
     }
 
     // actualizate warnings
-    if (invalidated != Print::APPLY_STATUS_UNCHANGED || background_process.empty()) {
+    if (invalidated != Print::APPLY_STATUS_UNCHANGED || deferred_validation || background_process.empty()) {
         if (background_process.empty())
             process_validation_warning({});
         actualize_slicing_warnings(*this->background_process.current_print());
@@ -11741,7 +12121,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
                                    __LINE__ % was_running % this->background_process.running() % invalidated % return_state %
                                    this->background_process.is_internal_cancelled();
     if (was_running && !this->background_process.running() && (return_state & UPDATE_BACKGROUND_PROCESS_RESTART) == 0) {
-        if (invalidated != Print::APPLY_STATUS_UNCHANGED || this->background_process.is_internal_cancelled()) {
+        if (invalidated != Print::APPLY_STATUS_UNCHANGED || previously_stopped || this->background_process.is_internal_cancelled()) {
             // The background processing was killed and it will not be restarted.
             // Post the "canceled" callback message, so that it will be processed after any possible pending status bar update messages.
             SlicingProcessCompletedEvent evt(EVT_PROCESS_COMPLETED, 0, SlicingProcessCompletedEvent::Cancelled, nullptr);
@@ -11815,7 +12195,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
 bool Plater::priv::restart_background_process(unsigned int state)
 {
     // A successful preflight is not permission to generate paths before final mapping validation.
-    if (m_support_validation_before_mapping || (state & UPDATE_BACKGROUND_PROCESS_MAPPING_PENDING) != 0)
+    if (m_support_validation_before_mapping || (state & (UPDATE_BACKGROUND_PROCESS_MAPPING_PENDING | UPDATE_BACKGROUND_PROCESS_TOWER_PENDING)) != 0)
         return false;
     if (!m_worker.is_idle()) {
         // Avoid a race condition
@@ -11869,6 +12249,12 @@ void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_remova
 
     // bitmask of UpdateBackgroundProcessReturnState
     unsigned int state = update_background_process(true);
+    if (state & UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+        defer_tower_action([this, output_path, output_path_on_removable_media] {
+            export_gcode(output_path, output_path_on_removable_media);
+        });
+        return;
+    }
     if (state & priv::UPDATE_BACKGROUND_PROCESS_REFRESH_SCENE)
         view3D->reload_scene(false);
 
@@ -11901,6 +12287,13 @@ void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_remova
 
     // bitmask of UpdateBackgroundProcessReturnState
     unsigned int state = update_background_process(true);
+    if (state & UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+        auto job = std::make_shared<PrintHostJob>(std::move(upload_job));
+        defer_tower_action([this, output_path, output_path_on_removable_media, job] {
+            export_gcode(output_path, output_path_on_removable_media, std::move(*job));
+        });
+        return;
+    }
     if (state & priv::UPDATE_BACKGROUND_PROCESS_REFRESH_SCENE)
         view3D->reload_scene(false);
 
@@ -13494,7 +13887,7 @@ void Plater::priv::clear_warnings(int plate_index)
     }
     
 }
-bool Plater::priv::warnings_dialog(int plate_index)
+bool Plater::priv::warnings_dialog(int plate_index, bool show_dialog)
 {
     if (current_warnings.empty())
         return true;
@@ -13516,6 +13909,9 @@ bool Plater::priv::warnings_dialog(int plate_index)
 
     if (!has_warning)
         return true;
+
+    if (!show_dialog)
+        return false;
 
     std::string ssWarning = _u8L("has floating regions. Please re-orient the object or enable support generation.");
     std::string ssWarning2 = _u8L("appears to have floating areas, which may cause print failure.\nPlease reorient the model or enable supports.\n\n ");
@@ -13545,7 +13941,7 @@ bool Plater::priv::warnings_dialog(int plate_index)
     }
 
     // text += "\n\nDo you still wish to export?";
-    MessageDialog msg_window(this->q, from_u8(text), _L("warnings"), wxOK | wxCANCEL);
+    ChangeBtnRichMsgDlg msg_window(this->q, from_u8(text), false, _L("warnings"), wxOK | wxCANCEL);
     const auto    res = msg_window.ShowModal();
     return res == wxID_CANCEL;
 }
@@ -13913,8 +14309,66 @@ void Plater::priv::start_pathological_probe(int plate_index, uint64_t expected_s
         });
 }
 
+void Plater::priv::show_no_tower_external_flush_warning(bool all_plates, int sliced_plate_index)
+{
+    if (printer_technology != ptFFF || m_is_slicing)
+        return;
+
+    for (int index = 0; index < partplate_list.get_plate_count(); ++index) {
+        if (!all_plates && index != sliced_plate_index)
+            continue;
+        auto* plate = partplate_list.get_plate(index);
+        auto* result = plate->get_slice_result();
+        if (!plate->is_slice_result_valid() || !result || result->id == 0)
+            continue;
+        const auto count = plate->get_print().print_statistics().no_tower_external_flush_count;
+        if (plate->get_print().config().enable_prime_tower.value || count <= 100)
+            continue;
+        // Exporting or reloading a cached result must not ask again. A new
+        // G-code generation gets a new print-step timestamp and a fresh choice.
+        const auto generation = plate->get_print().step_state_with_timestamp(psGCodeExport).timestamp;
+        const auto previous = m_no_tower_flush_warning_timestamps.find(index);
+        if (previous != m_no_tower_flush_warning_timestamps.end() && previous->second == generation)
+            continue;
+        m_no_tower_flush_warning_timestamps[index] = generation;
+        BOOST_LOG_TRIVIAL(info) << "[NO_TOWER_FLUSH] prompt plate=" << index + 1 << " external_visits=" << count;
+        MessageDialog dialog(q,
+            format_wxstr(_L("The no-tower algorithm for plate %1% requires %2% external purge visits, exceeding 100.\n"
+                           "The model has limited internal infill available for purging. Enabling a prime tower may reduce external purge travel and improve print quality.\n\n"
+                           "Enable the prime tower and slice again, or keep the current no-tower result?"), index + 1, count),
+            _L("No-tower infill"), wxYES_NO | wxICON_WARNING);
+        dialog.SetButtonLabel(wxID_YES, _L("Enable prime tower and slice again"));
+        dialog.SetButtonLabel(wxID_NO, _L("Continue without prime tower"));
+        dialog.Fit();
+        dialog.CenterOnParent();
+        // Closing the dialog also keeps the current result.
+        if (dialog.ShowModal() != wxID_YES)
+            continue;
+
+        auto* print_tab = dynamic_cast<TabPrint*>(wxGetApp().get_tab(Preset::TYPE_PRINT));
+        if (!print_tab)
+            return;
+        if (!all_plates)
+            q->select_plate(index);
+        // Restore the linked process/printer options through the field's path.
+        if (!print_tab->enable_prime_tower_for_no_tower_warning())
+            return;
+        q->CallAfter([this, all_plates]() {
+            SimpleEvent event(all_plates ? EVT_GLTOOLBAR_SLICE_ALL : EVT_GLTOOLBAR_SLICE_PLATE);
+            if (all_plates)
+                on_action_slice_all(event);
+            else
+                on_action_slice_plate(event);
+        });
+        return;
+    }
+}
+
 void Plater::priv::on_process_completed(SlicingProcessCompletedEvent& evt)
 {
+    // The update may have arrived while slicing. Apply it only after the
+    // completion handler has finished using the previous configuration.
+    wxGetApp().CallAfter([] { wxGetApp().reload_updated_presets(); });
     // DEFINE_PERFORMANCE_TEST("Plater::priv::on_process_completed");
 
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": enter, m_ignore_event %1%, status %2%") % m_ignore_event % evt.status();
@@ -14018,8 +14472,11 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent& evt)
     }
 
     // BBS: set the current plater's slice result to valid
-    if (!this->background_process.empty())
-        this->background_process.get_current_plate()->update_slice_result_valid_state(evt.success());
+    if (!this->background_process.empty()) {
+        auto* plate = this->background_process.get_current_plate();
+        plate->update_slice_result_valid_state(evt.success());
+        plate->finish_ai_recommendation_slice(evt.success());
+    }
 
     // BBS: update the action button according to the current plate's status
     bool ready_to_slice = !this->partplate_list.get_curr_plate()->is_slice_result_valid();
@@ -14162,14 +14619,8 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent& evt)
         q->Freeze();
         q->select_plate(m_cur_slice_plate);
         partplate_list.select_plate_view();
-        int ret = q->start_next_slice();
-        if (ret) {
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__
-                                    << boost::format(":slicing all, plate %1% can not be sliced, will stop") % m_cur_slice_plate;
-            m_is_slicing = false;
-            q->SetDropTarget(new PlaterDropTarget(*main_frame, *q));
-            Test::EVENT_SPREAD("slice_all_completed", "failed:start_next_plate");
-        }
+        if (q->start_next_slice())
+            next_plate_slice_failed();
         // not the last plate
         update_fff_scene_only_shells();
         q->Thaw();
@@ -14222,6 +14673,9 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent& evt)
 #endif // AUTOMATION_TOOL
     }
 #endif
+    if (is_finished && evt.success() && !has_error && !only_has_gcode_need_preview &&
+        printer_technology == ptFFF && !background_process.empty())
+        show_no_tower_external_flush_warning(m_slice_all, background_process.get_current_plate()->get_index());
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(", exit.");
 }
 
@@ -14799,6 +15253,8 @@ void Plater::priv::on_action_upload_gcode(SimpleEvent&)
 // BBS: add plate select logic
 void Plater::priv::on_plate_selected(SimpleEvent&)
 {
+    if (m_after_tower_preview && m_tower_action_plate != partplate_list.get_curr_plate()->id())
+        cancel_tower_action();
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received plate selected event\n";
     sidebar->obj_list()->on_plate_selected(partplate_list.get_curr_plate_index());
     show_pathological_probe_notification(partplate_list.get_curr_plate_index(), true);
@@ -15287,8 +15743,9 @@ void Plater::priv::init_notification_manager()
     notification_manager->init();
 
     auto cancel_callback = [this]() {
+        const bool canceled = cancel_tower_action();
         if (this->background_process.idle())
-            return false;
+            return canceled;
         this->background_process.stop();
         return true;
     };
@@ -16189,6 +16646,12 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
 {
     // Make sure that no updating function calls take_snapshot until we are done.
     SuppressSnapshots snapshot_supressor(q);
+    const bool previous_tower_suppression = m_suppress_tower_reposition;
+    m_suppress_tower_reposition = true;
+    ScopeGuard restore_tower_placement([this, previous_tower_suppression] {
+        m_suppress_tower_reposition = previous_tower_suppression;
+        m_tower_placement_states.clear();
+    });
 
     bool              temp_snapshot_was_taken    = this->undo_redo_stack().temp_snapshot_active();
     PrinterTechnology new_printer_technology     = it_snapshot->snapshot_data.printer_technology;
@@ -16285,9 +16748,10 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
             const DynamicPrintConfig& proj_cfg    = wxGetApp().preset_bundle->project_config;
             ConfigOptionFloats*       tower_x_opt = const_cast<ConfigOptionFloats*>(proj_cfg.option<ConfigOptionFloats>("wipe_tower_x"));
             ConfigOptionFloats*       tower_y_opt = const_cast<ConfigOptionFloats*>(proj_cfg.option<ConfigOptionFloats>("wipe_tower_y"));
-            // BBS: don't support wipe tower rotation
-            // double current_rotation = proj_cfg.opt_float("wipe_tower_rotation_angle");
-            bool need_update = false;
+            bool need_update = !model.wipe_tower.positions.empty() &&
+                               model.wipe_tower.rotation != config.opt_float("wipe_tower_rotation_angle");
+            if (need_update)
+                set_wipe_tower_rotation(model.wipe_tower.rotation);
             if (tower_x_opt->values.size() != model.wipe_tower.positions.size()) {
                 tower_x_opt->clear();
                 ConfigOptionFloat default_tower_x(40.f);
@@ -16808,6 +17272,8 @@ int Plater::new_project(bool skip_confirm, bool silent, const wxString& project_
     get_notification_manager()->bbl_close_3mf_warn_notification();
     get_notification_manager()->close_notification_of_type(NotificationType::PlaterError);
     get_notification_manager()->close_notification_of_type(NotificationType::PlaterWarning);
+    get_notification_manager()->close_notification_of_type(NotificationType::ValidateError);
+    get_notification_manager()->close_notification_of_type(NotificationType::ValidateWarning);
     get_notification_manager()->close_notification_of_type(NotificationType::SlicingError);
     get_notification_manager()->close_notification_of_type(NotificationType::SlicingSeriousWarning);
     get_notification_manager()->close_notification_of_type(NotificationType::SlicingWarning);
@@ -17684,7 +18150,10 @@ void Plater::calib_pa(const Calib_Params& params)
     }
     switch (params.mode) {
     case CalibMode::Calib_PA_Line: add_model(false, Slic3r::resources_dir() + "/calib/pressure_advance/pressure_advance_test.stl"); break;
-    case CalibMode::Calib_PA_Pattern: _calib_pa_pattern(params); break;
+    case CalibMode::Calib_PA_Pattern:
+        if (!_calib_pa_pattern(params))
+            return;
+        break;
     case CalibMode::Calib_PA_Tower: _calib_pa_tower(params); break;
     default: break;
     }
@@ -17692,7 +18161,7 @@ void Plater::calib_pa(const Calib_Params& params)
     p->background_process.fff_print()->set_calib_params(params);
 }
 
-void Plater::_calib_pa_pattern(const Calib_Params& params)
+bool Plater::_calib_pa_pattern(const Calib_Params& params)
 {
     // add "handle" cube
     sidebar().obj_list()->load_generic_subobject("Cube", ModelVolumeType::INVALID);
@@ -17787,6 +18256,15 @@ void Plater::_calib_pa_pattern(const Calib_Params& params)
     const Vec3d                 plate_origin   = get_partplate_list().get_current_plate_origin();
     CalibPressureAdvancePattern pa_pattern(params, full_config, is_bbl_machine, model(), plate_origin);
 
+    const BoundingBoxf printable_bbox = get_extents(full_config.opt<ConfigOptionPoints>("printable_area")->values);
+    if (pa_pattern.print_size_x() > printable_bbox.size().x() || pa_pattern.print_size_y() > printable_bbox.size().y()) {
+        MessageDialog msg_dlg(nullptr,
+                              _L("The V-shape calibration pattern does not fit in the printable area. Please reduce the PA range or increase the PA step."),
+                              wxEmptyString, wxICON_WARNING | wxOK);
+        msg_dlg.ShowModal();
+        return false;
+    }
+
     // scale cube to suit test
     GizmoObjectManipulation& giz_obj_manip = p->view3D->get_canvas3d()->get_gizmos_manager().get_object_manipulation();
     giz_obj_manip.set_uniform_scaling(true);
@@ -17802,6 +18280,7 @@ void Plater::_calib_pa_pattern(const Calib_Params& params)
     pa_pattern.generate_custom_gcodes(full_config, is_bbl_machine, model(), plate_origin);
     model().calib_pa_pattern = std::make_unique<CalibPressureAdvancePattern>(pa_pattern);
     changed_objects({0});
+    return true;
 }
 
 void Plater::cut_horizontal(size_t obj_idx, size_t instance_idx, double z, ModelObjectCutAttributes attributes)
@@ -20683,6 +21162,8 @@ void Plater::set_number_of_copies(/*size_t num*/)
 
 void Plater::fill_bed_with_instances()
 {
+    if (p->await_tower_scene([this] { fill_bed_with_instances(); }))
+        return;
     auto& w = get_ui_job_worker();
     if (w.is_idle()) {
         p->take_snapshot(_u8L("Arrange"));
@@ -20774,6 +21255,10 @@ void Plater::export_gcode(bool prefer_removable)
             // Update the background processing, so that the placeholder parser will get the correct values for the ouput file template.
             // Also if there is something wrong with the current configuration, a pop-up dialog will be shown and the export will not be performed.
             unsigned int state = this->p->update_restart_background_process(false, false);
+            if (state & priv::UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+                p->defer_tower_action([this, prefer_removable] { export_gcode(prefer_removable); });
+                return;
+            }
             if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
                 return;
             default_output_file = this->p->background_process.output_filepath_for_project("");
@@ -20982,6 +21467,10 @@ void Plater::export_gcode_3mf(bool export_all)
         // Update the background processing, so that the placeholder parser will get the correct values for the ouput file template.
         // Also if there is something wrong with the current configuration, a pop-up dialog will be shown and the export will not be performed.
         unsigned int state = this->p->update_restart_background_process(false, false);
+        if (state & priv::UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+            p->defer_tower_action([this, export_all] { export_gcode_3mf(export_all); });
+            return;
+        }
         if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
             return;
         default_output_file = this->p->background_process.output_filepath_for_project("");
@@ -21286,6 +21775,17 @@ int Plater::export_gcode_3mf_headless(const fs::path& output_path_in, bool expor
         return 2;
     }
 
+    int plate_idx = get_partplate_list().get_curr_plate_index();
+    if (export_all)
+        plate_idx = PLATE_ALL_IDX;
+
+    // Headless callers cannot dismiss modal dialogs. Return the existing
+    // warning error before changing export state so they can use the 3MF fallback.
+    if (!export_all && !p->warnings_dialog(plate_idx, /*show_dialog*/ false)) {
+        err = "warnings_dialog rejected";
+        return 3;
+    }
+
     fs::path output_path = output_path_in;
 
     // 2) 瑙勮寖鎵╁睍鍚嶏紙涓庡師鍑芥暟涓€鑷达級
@@ -21317,22 +21817,12 @@ int Plater::export_gcode_3mf_headless(const fs::path& output_path_in, bool expor
     p->last_output_path     = output_path.string();
     p->last_output_dir_path = output_path.parent_path().string();
 
-    int plate_idx = get_partplate_list().get_curr_plate_index();
-    if (export_all)
-        plate_idx = PLATE_ALL_IDX;
-
     // 4) 鐪熸瀵煎嚭
     int ret = 0;
     if (!export_all && output_path.extension().string() == ".gcode") {
-        if (p->warnings_dialog(plate_idx)) {
-            p->show_warning_dialog_popup_window = false;
-            p->export_gcode(output_path, /*save_tmp*/ false);
-            p->show_warning_dialog_popup_window = false;
-            ret                                 = 0;
-        } else {
-            err = "warnings_dialog rejected";
-            return 3;
-        }
+        p->show_warning_dialog_popup_window = false;
+        p->export_gcode(output_path, /*save_tmp*/ false);
+        p->show_warning_dialog_popup_window = false;
     } else {
         ret = export_3mf(output_path, SaveStrategy::Silence | SaveStrategy::SplitModel | SaveStrategy::WithGcode | SaveStrategy::SkipModel,
                          plate_idx);
@@ -22679,20 +23169,12 @@ void Plater::check_filament_vendor_for_models()
 // BBS: add multiple plate reslice logic
 void Plater::reslice()
 {
+    // A second click replaces any earlier deferred action before belt transforms are applied.
+    p->cancel_tower_action();
     RetractConfigTrace trace("Plater.reslice", this);
     if (RetractConfigTrace::enabled())
         trace.note("CONTEXT", " pa_pattern=", model().calib_pa_pattern.get(), " objects=", model().objects.size());
     const auto reslice_started_at = std::chrono::steady_clock::now();
-    const auto abort_preflight_timing = [this, &reslice_started_at](const char* reason) {
-        if (!p->m_waiting_for_first_slice_progress)
-            return;
-        BOOST_LOG_TRIVIAL(warning) << "[SLICE_PREFLIGHT_TIMING] stage=CLICK_TO_FIRST_VISIBLE_PROGRESS ABORT elapsed_ms="
-                                   << std::chrono::duration<double, std::milli>(
-                                          std::chrono::steady_clock::now() - reslice_started_at)
-                                          .count()
-                                   << " reason=" << reason;
-        p->m_waiting_for_first_slice_progress = false;
-    };
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__
                             << boost::format(", Line %1%: enter, process_completed_with_error=%2%") % __LINE__ %
                                    p->process_completed_with_error;
@@ -22700,14 +23182,14 @@ void Plater::reslice()
     if (p->process_completed_with_error == p->partplate_list.get_curr_plate_index()) {
         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": process_completed_with_error, return directly");
         reset_gcode_toolpaths();
-        abort_preflight_timing("invalid_data");
+        abort_preflight_timing(reslice_started_at, "invalid_data");
         return;
     }
 
     // In case SLA gizmo is in editing mode, refuse to continue
     // and notify user that he should leave it first.
     if (get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true)) {
-        abort_preflight_timing("gizmo_editing");
+        abort_preflight_timing(reslice_started_at, "gizmo_editing");
         return;
     }
 
@@ -22717,7 +23199,7 @@ void Plater::reslice()
     const auto stop_ui_jobs_started_at = std::chrono::steady_clock::now();
     if (!stop_queue(this->get_ui_job_worker(), timeout_ms)) {
         BOOST_LOG_TRIVIAL(error) << "Could not stop UI job within " << timeout_ms << " milliseconds timeout!";
-        abort_preflight_timing("stop_ui_jobs_timeout");
+        abort_preflight_timing(reslice_started_at, "stop_ui_jobs_timeout");
         return;
     }
     BOOST_LOG_TRIVIAL(warning) << "[SLICE_PREFLIGHT_TIMING] stage=STOP_UI_JOBS elapsed_ms="
@@ -22757,8 +23239,33 @@ void Plater::reslice()
 
     // FIXME Don't reslice if export of G-code or sending to OctoPrint is running.
     //  bitmask of UpdateBackgroundProcessReturnState
-    const auto update_background_started_at = std::chrono::steady_clock::now();
-    unsigned int state = this->p->update_background_process(true);
+    continue_reslice(reslice_started_at, std::chrono::steady_clock::now());
+}
+
+void Plater::abort_preflight_timing(std::chrono::steady_clock::time_point reslice_started_at, const char* reason)
+{
+    if (!p->m_waiting_for_first_slice_progress)
+        return;
+    BOOST_LOG_TRIVIAL(warning) << "[SLICE_PREFLIGHT_TIMING] stage=CLICK_TO_FIRST_VISIBLE_PROGRESS ABORT elapsed_ms="
+                               << std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - reslice_started_at)
+                                      .count()
+                               << " reason=" << reason;
+    p->m_waiting_for_first_slice_progress = false;
+}
+
+void Plater::continue_reslice(std::chrono::steady_clock::time_point reslice_started_at,
+                              std::chrono::steady_clock::time_point update_background_started_at)
+{
+    const unsigned int state = p->update_background_process(true);
+    if (state & priv::UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+        p->defer_tower_action([this, reslice_started_at, update_background_started_at] {
+            continue_reslice(reslice_started_at, update_background_started_at);
+        });
+        p->m_tower_belt_prepared = wxGetApp().preset_bundle->machine_is_belt();
+        return;
+    }
+    p->m_tower_belt_prepared = false;
     BOOST_LOG_TRIVIAL(warning) << "[SLICE_PREFLIGHT_TIMING] stage=UPDATE_BACKGROUND_PROCESS elapsed_ms="
                                << std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - update_background_started_at)
@@ -22806,7 +23313,7 @@ void Plater::reslice()
                                    << boost::format(": state %1% is UPDATE_BACKGROUND_PROCESS_INVALID, can not slice") % state;
         p->update_fff_scene_only_shells();
         p->restore_belt_transformation();
-        abort_preflight_timing("invalid_background_process");
+        abort_preflight_timing(reslice_started_at, "invalid_background_process");
         return;
     }
 
@@ -22829,12 +23336,25 @@ void Plater::reslice()
         p->m_is_slicing = true;
         this->SetDropTarget(nullptr);
 
+        // Attribute only a successfully applied recommendation on this actual slice plate.
+        if (auto* plate = get_partplate_list().get_curr_plate()) {
+            const std::string& recommend_id = plate->get_ai_recommend_id();
+            if (!recommend_id.empty() && wxGetApp().preset_bundle) {
+                const auto* presets = wxGetApp().preset_bundle;
+                nlohmann::json tracking = {
+                    {"recommend_id", recommend_id},
+                    {"printer", presets->printers.get_edited_preset().name},
+                    {"process", presets->prints.get_edited_preset().name}
+                };
+                wxGetApp().track_event("ai_slice_param_start", tracking.dump());
+            }
+        }
         // upload analytics data here
         AnalyticsDataUploadManager::getInstance().triggerUploadTasks(AnalyticsUploadTiming::ON_SLICE_PLATE_CMD,
                                                                     {AnalyticsDataEventType::ANALYTICS_SLICE_PLATE});
     }else{
         p->restore_belt_transformation();
-        abort_preflight_timing("background_process_not_started");
+        abort_preflight_timing(reslice_started_at, "background_process_not_started");
     }
 
     bool clean_gcode_toolpaths = true;
@@ -22945,6 +23465,15 @@ void Plater::record_slice_preset(std::string action)
 }
 
 // BBS: add project slicing related logic
+void Plater::priv::next_plate_slice_failed()
+{
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                            << boost::format(":slicing all, plate %1% can not be sliced, will stop") % m_cur_slice_plate;
+    m_is_slicing = false;
+    q->SetDropTarget(new PlaterDropTarget(*main_frame, *q));
+    Test::EVENT_SPREAD("slice_all_completed", "failed:start_next_plate");
+}
+
 int Plater::start_next_slice()
 {
     // Stop arrange and (or) optimize rotation tasks.
@@ -22953,6 +23482,13 @@ int Plater::start_next_slice()
     // FIXME Don't reslice if export of G-code or sending to OctoPrint is running.
     //  bitmask of UpdateBackgroundProcessReturnState
     unsigned int state = this->p->update_background_process(true, false, false);
+    if (state & priv::UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+        p->defer_tower_action([this] {
+            if (start_next_slice())
+                p->next_plate_slice_failed();
+        });
+        return 0;
+    }
     if (state & priv::UPDATE_BACKGROUND_PROCESS_REFRESH_SCENE)
         this->p->view3D->reload_scene(false);
 
@@ -23031,6 +23567,10 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn, bool us
         // Update the background processing, so that the placeholder parser will get the correct values for the ouput file template.
         // Also if there is something wrong with the current configuration, a pop-up dialog will be shown and the export will not be performed.
         unsigned int state = this->p->update_restart_background_process(false, false);
+        if (state & priv::UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+            p->defer_tower_action([this, plate_idx, proFn, use_3mf] { send_gcode_legacy(plate_idx, proFn, use_3mf); });
+            return;
+        }
         if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
             return;
         default_output_file = this->p->background_process.output_filepath_for_project("");
@@ -23118,6 +23658,10 @@ void Plater::send_gcode_to_fluidd(int plate_idx, Export3mfProgressFn proFn, bool
     fs::path default_output_file;
     try {
         unsigned int state = this->p->update_restart_background_process(false, false);
+        if (state & priv::UPDATE_BACKGROUND_PROCESS_TOWER_PENDING) {
+            p->defer_tower_action([this, plate_idx, proFn, use_3mf] { send_gcode_to_fluidd(plate_idx, proFn, use_3mf); });
+            return;
+        }
         if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
             return;
         default_output_file = this->p->background_process.output_filepath_for_project("");
@@ -23482,7 +24026,8 @@ ZaaUiPlanContext zaa_build_plan_context(Plater& plater, const ZaaUiNormalization
 
     DynamicPrintConfig effective_global = *print_tab->get_config();
     if (request.scope == ZaaUiChangeScope::Global && changed_config != nullptr) {
-        for (const char* key : {"zaa_enabled", "seam_slope_type", "spiral_mode", "enable_mixed_color_sublayer"})
+        for (const char* key : {"zaa_enabled", "seam_slope_type", "spiral_mode", "enable_mixed_color_sublayer", "enable_arc_fitting",
+                               "max_volumetric_extrusion_rate_slope", "smooth_speed_discontinuity_area"})
             if (changed_config->has(key))
                 effective_global.set_key_value(key, changed_config->option(key)->clone());
     }
@@ -23491,7 +24036,10 @@ ZaaUiPlanContext zaa_build_plan_context(Plater& plater, const ZaaUiNormalization
         effective_global.opt_bool("zaa_enabled"),
         effective_global.opt_enum<SeamScarfType>("seam_slope_type") != SeamScarfType::None,
         effective_global.opt_bool("spiral_mode"),
-        effective_global.opt_bool("enable_mixed_color_sublayer")
+        effective_global.opt_bool("enable_mixed_color_sublayer"),
+        effective_global.opt_bool("enable_arc_fitting"),
+        effective_global.opt_float("max_volumetric_extrusion_rate_slope") > 0.,
+        effective_global.opt_bool("smooth_speed_discontinuity_area")
     };
 
     std::unordered_set<size_t> scoped_ids;
@@ -23529,29 +24077,43 @@ wxString zaa_feature_name(const std::string& key)
         return _L("Spiral vase");
     if (key == "zaa_enabled")
         return _L("Z contouring");
+    if (key == "enable_arc_fitting")
+        return _L("Arc fitting");
     if (key == "seam_slope_type")
         return _L("Scarf joint seam (beta)");
     return _L("Mixed color sublayer");
 }
 
-void zaa_append_action(wxString& actions, const wxString& feature, const wxString& scope)
+void zaa_append_action_text(wxString& actions, const wxString& action)
 {
     if (!actions.empty())
         actions += "\n";
-    actions += "  - " + format_wxstr(_L("Disable \"%1%\" (%2%)"), feature, scope);
+    actions += "  - " + action;
+}
+
+void zaa_append_action(wxString& actions, const wxString& feature, const wxString& scope = wxEmptyString)
+{
+    zaa_append_action_text(actions, scope.empty() ? format_wxstr(_L("Disable \"%1%\""), feature) :
+                                                  format_wxstr(_L("Disable \"%1%\" (%2%)"), feature, scope));
 }
 
 wxString zaa_plan_actions(const ZaaUiNormalizationPlan& plan)
 {
     wxString actions;
     if (plan.disable_global_spiral)
-        zaa_append_action(actions, zaa_feature_name("spiral_mode"), _L("Global"));
+        zaa_append_action(actions, zaa_feature_name("spiral_mode"));
     if (plan.disable_global_zaa)
-        zaa_append_action(actions, zaa_feature_name("zaa_enabled"), _L("Global"));
+        zaa_append_action(actions, zaa_feature_name("zaa_enabled"));
+    if (plan.disable_global_arc_fitting)
+        zaa_append_action_text(actions, format_wxstr(_L("Uncheck \"%1%\""), zaa_feature_name("enable_arc_fitting")));
+    if (plan.disable_global_extrusion_smoothing)
+        zaa_append_action_text(actions, format_wxstr(_L("Set \"%1%\" to 0 (disabled)"), _L("Extrusion rate smoothing")));
+    if (plan.disable_global_speed_smoothing)
+        zaa_append_action_text(actions, format_wxstr(_L("Uncheck \"%1%\""), _L("Smooth speed discontinuity area (Beta)")));
     if (plan.disable_global_scarf)
-        zaa_append_action(actions, zaa_feature_name("seam_slope_type"), _L("Global"));
+        zaa_append_action(actions, zaa_feature_name("seam_slope_type"));
     if (plan.disable_global_mixed)
-        zaa_append_action(actions, zaa_feature_name("enable_mixed_color_sublayer"), _L("Global"));
+        zaa_append_action(actions, zaa_feature_name("enable_mixed_color_sublayer"));
     if (!plan.spiral_false_object_ids.empty())
         zaa_append_action(actions, zaa_feature_name("spiral_mode"), _L("affected Plate setting(s)"));
     if (!plan.zaa_false_object_ids.empty())
@@ -23561,6 +24123,20 @@ wxString zaa_plan_actions(const ZaaUiNormalizationPlan& plan)
         zaa_append_action(actions, zaa_feature_name("seam_slope_type"),
                           format_wxstr(_L("%1% object(s)"), plan.scarf_none_object_ids.size()));
     return actions;
+}
+
+wxString zaa_conflict_message(const ZaaUiNormalizationRequest& request, const ZaaUiNormalizationPlan& plan)
+{
+    if (request.config_load)
+        return _L("The loaded configuration contains conflicting process settings. The following settings will be turned off:") +
+               "\n\n" + zaa_plan_actions(plan);
+
+    wxString message = format_wxstr(_L("Enabling \"%1%\" conflicts with the following active settings."),
+                                    zaa_feature_name(request.changed_key));
+    message += "\n\n" + _L("To keep the feature you just enabled, Creality Print will make the following changes:");
+    message += "\n" + zaa_plan_actions(plan);
+    message += "\n\n" + _L("Apply these changes?");
+    return message;
 }
 
 void zaa_disable_changed_feature(const ZaaUiNormalizationRequest& request, DynamicPrintConfig* changed_config)
@@ -23591,6 +24167,9 @@ wxString Plater::get_zaa_ui_conflict_message(const ZaaUiNormalizationRequest& re
             return _L("This object has an active Scarf joint seam setting stored at Volume, Material, or Layer range scope. It cannot be disabled safely, so the object settings were not changed and slicing this Plate will remain blocked until the conflict is resolved.");
         return _L("An active Scarf joint seam setting is stored at Volume, Material, or Layer range scope and cannot be disabled safely by this action.");
     }
+
+    if (context.plan.arc_fitting_conflict)
+        return zaa_conflict_message(request, context.plan);
 
     wxString message = spiral_already_enabled ?
         _L("To use this object on a Plate with Spiral vase enabled, the following conflicting settings will be disabled:") :
@@ -23651,7 +24230,8 @@ bool Plater::apply_zaa_ui_normalization(const ZaaUiNormalizationRequest& request
         *changed_feature_rejected = false;
     if (!request.changed_feature_enabled ||
         (request.changed_key != "zaa_enabled" && request.changed_key != "enable_mixed_color_sublayer" &&
-         request.changed_key != "seam_slope_type" && request.changed_key != "spiral_mode"))
+         request.changed_key != "seam_slope_type" && request.changed_key != "spiral_mode" &&
+         request.changed_key != "enable_arc_fitting"))
         return false;
 
     const auto reject_reentrant_request = [&] {
@@ -23700,14 +24280,17 @@ bool Plater::apply_zaa_ui_normalization(const ZaaUiNormalizationRequest& request
         return true;
     }
 
-    if (!conflict_already_confirmed) {
-        wxString message = format_wxstr(_L("Enabling \"%1%\" conflicts with the following active settings."),
-                                        zaa_feature_name(request.changed_key));
-        message += "\n\n" + _L("To keep the feature you just enabled, Creality Print will make the following changes:");
-        message += "\n" + zaa_plan_actions(plan);
-        message += "\n\n" + _L("Apply these changes?");
-        MessageDialog dialog(this, message, _L("Resolve process parameter conflicts"),
-                             wxICON_WARNING | wxYES | wxNO);
+    if (plan.arc_fitting_conflict && request.config_load) {
+        MessageDialog dialog(wxGetApp().mainframe, zaa_conflict_message(request, plan),
+                             _L("Warning"), wxICON_WARNING | wxOK);
+        dialog.ShowModal();
+    } else if (!conflict_already_confirmed) {
+        wxWindow* dialog_parent = this;
+        if (plan.arc_fitting_conflict)
+            dialog_parent = wxGetApp().mainframe;
+        MessageDialog dialog(dialog_parent, zaa_conflict_message(request, plan),
+                             _L("Resolve process parameter conflicts"), wxICON_WARNING | wxYES | wxNO);
+        dialog.SetEscapeId(wxID_NO);
         if (dialog.ShowModal() != wxID_YES) {
             zaa_disable_changed_feature(request, changed_config);
             if (changed_feature_rejected != nullptr)
@@ -23719,7 +24302,7 @@ bool Plater::apply_zaa_ui_normalization(const ZaaUiNormalizationRequest& request
     if (!snapshot_already_taken)
         take_snapshot(_u8L("Resolve process parameter conflicts"));
 
-    // A local winner may have a global loser (currently Mixed color sublayer).
+    // A local winner may have global losers such as Arc fitting or Mixed color sublayer.
     // Write the edited preset directly, but defer its UI refresh until the
     // current Object/Plate callback has committed the winner. Tab::load_config
     // refreshes ObjectSettings synchronously and would otherwise replace the
@@ -23736,6 +24319,14 @@ bool Plater::apply_zaa_ui_normalization(const ZaaUiNormalizationRequest& request
         set_global_bool("spiral_mode", false);
     if (plan.disable_global_zaa)
         set_global_bool("zaa_enabled", false);
+    if (plan.disable_global_arc_fitting)
+        set_global_bool("enable_arc_fitting", false);
+    if (plan.disable_global_speed_smoothing)
+        set_global_bool("smooth_speed_discontinuity_area", false);
+    if (plan.disable_global_extrusion_smoothing) {
+        global_target->set_key_value("max_volumetric_extrusion_rate_slope", new ConfigOptionFloat(0.));
+        live_global_changed = live_global_changed || global_target == live_global;
+    }
     if (plan.disable_global_scarf) {
         global_target->set_key_value("seam_slope_type",
                                      new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
@@ -24463,6 +25054,11 @@ bool Plater::has_scene_filament_source_snapshot() const
 
 void Plater::arrange()
 {
+    if (p->await_tower_scene([this, state = get_prepare_state()] {
+            set_prepare_state(state);
+            arrange();
+        }))
+        return;
     auto& w = get_ui_job_worker();
     if (w.is_idle()) {
         p->take_snapshot(_u8L("Arrange"));
@@ -24815,6 +25411,30 @@ ThumbnailData Plater::get_gcode_thumbnail() { return p->m_gcode_thumbnail; }
 // BBS: partplate list related functions
 Slic3r::GUI::PartPlateList& Plater::get_partplate_list() { return p->partplate_list; }
 
+std::shared_ptr<const WipeTowerPreview> Plater::request_wipe_tower_preview(int plate_index, WipeTowerPreviewInput input, bool for_shell)
+{
+    const PartPlate* plate = p->partplate_list.get_plate(plate_index);
+    if (!plate)
+        return {};
+    // Dragging uses the displayed mesh to constrain its position.
+    reserve_idle_purge_volume(input);
+    const auto use = for_shell ? WipeTowerPreviewCache::Use::Shell : WipeTowerPreviewCache::Use::Scene;
+    const auto state = p->m_tower_placement_states.find(plate_index);
+    if (!for_shell && !plate->is_locked() && state != p->m_tower_placement_states.end() &&
+        state->second.plate_id == plate->id() && state->second.loaded_pose) {
+        const double angle = input.config.wipe_tower_rotation_angle.value;
+        const Vec2d anchor(input.config.wipe_tower_x.get_at(plate_index), input.config.wipe_tower_y.get_at(plate_index));
+        const auto bed = Polygon::new_scale(input.config.printable_area.values);
+        auto preview = p->request_tower_preview(*plate, use, std::move(input)).preview;
+        // Keep the saved off-bed pose out of the first rendered scene while
+        // placement is pending. An unsuccessful search releases it for editing.
+        if (preview && !diff(preview->footprint(angle, anchor), bed).empty())
+            return {};
+        return preview;
+    }
+    return p->request_tower_preview(*plate, use, std::move(input)).preview;
+}
+
 void Plater::apply_background_progress()
 {
     PartPlate* part_plate   = p->partplate_list.get_curr_plate();
@@ -24916,8 +25536,8 @@ int Plater::select_plate(int plate_index, bool need_slice)
             // check inside status
             // model_fits = p->view3D->get_canvas3d()->check_volumes_outside_state() != ModelInstancePVS_Partly_Outside;
             // bool validate_err = false;
-            validate_current_plate(model_fits, validate_err);
-            if (model_fits && !validate_err) {
+            const bool checked = try_validate_current_plate(model_fits, validate_err);
+            if (model_fits && (!checked || !validate_err)) {
                 p->process_completed_with_error = -1;
             } else {
                 p->process_completed_with_error = p->partplate_list.get_curr_plate_index();
@@ -24927,7 +25547,7 @@ int Plater::select_plate(int plate_index, bool need_slice)
                     // p->process_completed_with_error = -1;
                     p->m_slice_all = false;
                     reset_gcode_toolpaths();
-                    if (model_fits && !validate_err)
+                    if (model_fits && (!checked || !validate_err))
                         reslice();
                     else {
                         p->main_frame->update_slice_print_status(MainFrame::eEventPlateUpdate, false);
@@ -24999,6 +25619,17 @@ int Plater::select_sliced_plate(int plate_index)
 
 void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
 {
+    try_validate_current_plate(model_fits, validate_error);
+}
+
+bool Plater::is_tower_validation_pending() const
+{
+    const PartPlate* plate = p->partplate_list.get_curr_plate();
+    return plate && p->m_tower_validation_plate.valid() && p->m_tower_validation_plate == plate->id();
+}
+
+bool Plater::try_validate_current_plate(bool& model_fits, bool& validate_error)
+{
     model_fits     = p->view3D->get_canvas3d()->check_volumes_outside_state() != ModelInstancePVS_Partly_Outside;
     validate_error = false;
     const bool belt_machine = wxGetApp().preset_bundle->machine_is_belt();
@@ -25011,8 +25642,15 @@ void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
         StringObjectException warning;
         Polygons              polygons;
         std::vector<std::pair<Polygon, float>> height_polygons;
-        StringObjectException                  err = p->background_process.validate(
-            &warning, &polygons, &height_polygons, support_validation_waits_for_filament_grouping());
+        bool preview_failed = false;
+        auto validation = p->try_validate_background(warning, polygons, height_polygons, support_validation_waits_for_filament_grouping(), preview_failed);
+        if (!validation) {
+            p->m_tower_validation_plate = p->background_process.get_current_plate()->id();
+            validate_error = true; // Callers requiring a definitive answer must wait for validation.
+            p->partplate_list.get_curr_plate()->update_slice_ready_status(model_fits);
+            return false;
+        }
+        StringObjectException& err = *validation;
         // update string by type
         post_process_string_object_exception(err);
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__
@@ -25051,7 +25689,8 @@ void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
             p->view3D->get_canvas3d()->request_extra_frame();
         } else {
             // Temporarily applied to F031 project
-            if (is_F031 && err.type != STRING_EXCEPT_PROCESS_PARAMETER_MUTEX) {
+            if (is_F031 && !preview_failed && err.type != STRING_EXCEPT_PROCESS_PARAMETER_MUTEX &&
+                err.type != STRING_EXCEPT_PRIME_TOWER_OUTSIDE_PLATE) {
                 p->partplate_list.get_curr_plate()->update_apply_result_invalid(false);
                 p->partplate_list.get_curr_plate()->set_validate_error_message("");  // Clear error message
                 p->notification_manager->set_all_slicing_errors_gray(true);
@@ -25090,7 +25729,7 @@ void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
     PartPlate* part_plate = p->partplate_list.get_curr_plate();
     part_plate->update_slice_ready_status(model_fits);
 
-    return;
+    return true;
 }
 
 void Plater::open_platesettings_dialog(wxCommandEvent& evt)
@@ -25107,17 +25746,20 @@ void Plater::open_platesettings_dialog(wxCommandEvent& evt)
         dlg.sync_print_seq(0);
 
     auto first_layer_print_seq = curr_plate->get_first_layer_print_sequence();
-    if (first_layer_print_seq.empty())
-        dlg.sync_first_layer_print_seq(0);
-    else
-        dlg.sync_first_layer_print_seq(1, curr_plate->get_first_layer_print_sequence());
+    const ConfigOptionEnum<LayerSeq>* first_layer_choice =
+        curr_plate->config()->option<ConfigOptionEnum<LayerSeq>>("first_layer_sequence_choice");
+    const int first_layer_selection = first_layer_choice != nullptr
+        ? int(first_layer_choice->value)
+        : (first_layer_print_seq.empty() ? int(flsAuto) : int(flsCutomize));
+    dlg.sync_first_layer_print_seq(first_layer_selection, first_layer_print_seq);
 
     auto other_layers_print_seq = curr_plate->get_other_layers_print_sequence();
-    if (other_layers_print_seq.empty())
-        dlg.sync_other_layers_print_seq(0, {});
-    else {
-        dlg.sync_other_layers_print_seq(1, curr_plate->get_other_layers_print_sequence());
-    }
+    const ConfigOptionEnum<LayerSeq>* other_layers_choice =
+        curr_plate->config()->option<ConfigOptionEnum<LayerSeq>>("other_layers_sequence_choice");
+    const int other_layers_selection = other_layers_choice != nullptr
+        ? int(other_layers_choice->value)
+        : (other_layers_print_seq.empty() ? int(flsAuto) : int(flsCutomize));
+    dlg.sync_other_layers_print_seq(other_layers_selection, other_layers_print_seq);
 
     dlg.sync_spiral_mode(curr_plate->get_spiral_vase_mode(), !curr_plate->has_spiral_mode_config());
 
@@ -25132,12 +25774,24 @@ void Plater::open_platesettings_dialog(wxCommandEvent& evt)
         }
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("select bed type %1% for plate %2% at plate side") % bt_sel % plate_index;
 
-        if (dlg.get_first_layer_print_seq_choice() != 0)
+        const LayerSeq first_layer_selection = LayerSeq(dlg.get_first_layer_print_seq_choice());
+        if (first_layer_selection == flsAuto)
+            curr_plate->config()->erase("first_layer_sequence_choice");
+        else
+            curr_plate->config()->set_key_value(
+                "first_layer_sequence_choice", new ConfigOptionEnum<LayerSeq>(first_layer_selection));
+        if (first_layer_selection == flsCutomize)
             curr_plate->set_first_layer_print_sequence(dlg.get_first_layer_print_seq());
         else
             curr_plate->set_first_layer_print_sequence({});
 
-        if (dlg.get_other_layers_print_seq_choice() != 0)
+        const LayerSeq other_layers_selection = LayerSeq(dlg.get_other_layers_print_seq_choice());
+        if (other_layers_selection == flsAuto)
+            curr_plate->config()->erase("other_layers_sequence_choice");
+        else
+            curr_plate->config()->set_key_value(
+                "other_layers_sequence_choice", new ConfigOptionEnum<LayerSeq>(other_layers_selection));
+        if (other_layers_selection == flsCutomize)
             curr_plate->set_other_layers_print_sequence(dlg.get_other_layers_print_seq_infos());
         else
             curr_plate->set_other_layers_print_sequence({});
@@ -25213,7 +25867,7 @@ int Plater::select_plate_by_hover_id(int hover_id, bool right_click, bool isModi
             // always apply the current plate's print
             invalidated = p->background_process.apply(this->model(), wxGetApp().preset_bundle->full_config());
             bool model_fits, validate_err;
-            validate_current_plate(model_fits, validate_err);
+            const bool checked = try_validate_current_plate(model_fits, validate_err);
 
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__
                                     << boost::format(" %1%: after apply, invalidated= %2%, previous result_valid %3% ") % __LINE__ %
@@ -25239,7 +25893,7 @@ int Plater::select_plate_by_hover_id(int hover_id, bool right_click, bool isModi
                 }
             } else {
                 // check inside status
-                if (model_fits && !validate_err) {
+                if (model_fits && (!checked || !validate_err)) {
                     p->process_completed_with_error = -1;
                 } else {
                     p->process_completed_with_error = p->partplate_list.get_curr_plate_index();
@@ -25373,8 +26027,9 @@ bool Plater::is_background_process_slicing() const { return p->m_is_slicing; }
 
 bool Plater::cancel_background_slicing()
 {
+    const bool canceled = p->cancel_tower_action();
     if (!p->background_process.running() && !p->m_is_slicing)
-        return false;
+        return canceled;
 
     BOOST_LOG_TRIVIAL(info) << "Canceling background slicing from AI bridge";
     p->background_process.stop();
@@ -26184,12 +26839,29 @@ void Sidebar::update_mixed_filament_panel(bool sync_manager)
         auto *header_sizer = new wxBoxSizer(wxHORIZONTAL);
         row->SetCursor(wxCursor(wxCURSOR_ARROW));
 
-        // Swatch with virtual filament ID overlay (15% smaller with rounded corners)
-        auto *swatch = new wxPanel(row, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(19), FromDIP(16)), wxBORDER_NONE);
-        const wxColour swatch_color(mf.display_color);
+        // Match the component badge size, with a virtual filament ID overlay and rounded corners.
+        auto *swatch = new wxPanel(row, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(20), FromDIP(20)), wxBORDER_NONE);
+        wxColour swatch_color(mf.display_color);
+        const bool has_two_components = mf.gradient_component_ids.empty() ||
+            decode_gradient_slots(mf.gradient_component_ids).size() == 2;
+        const bool show_gradient = mf.gradient_enabled && has_two_components && !has_warning &&
+            mf.component_a >= 1 && mf.component_a <= palette.size() &&
+            mf.component_b >= 1 && mf.component_b <= palette.size();
+        wxColour gradient_from, gradient_to;
+        if (show_gradient) {
+            // Like Bambu Studio's mixed-filament ID badge, show a left-to-right
+            // RGB ramp between the original component colors. This is a mode
+            // indicator, not a preview of the physically blended print color.
+            const int direction = infer_gradient_direction_from_curve(mf.gradient_direction, mf.gradient_curve);
+            gradient_from = palette[(direction == 0 ? mf.component_a : mf.component_b) - 1];
+            gradient_to = palette[(direction == 0 ? mf.component_b : mf.component_a) - 1];
+            swatch_color = wxColour((gradient_from.Red() + gradient_to.Red()) / 2,
+                                    (gradient_from.Green() + gradient_to.Green()) / 2,
+                                    (gradient_from.Blue() + gradient_to.Blue()) / 2);
+        }
         swatch->SetBackgroundColour(row_bg_used);
-        swatch->SetMinSize(wxSize(FromDIP(19), FromDIP(16)));
-        swatch->Bind(wxEVT_PAINT, [swatch, mixed_filament_id, swatch_color, row_bg_used](wxPaintEvent&) {
+        swatch->SetMinSize(wxSize(FromDIP(20), FromDIP(20)));
+        swatch->Bind(wxEVT_PAINT, [swatch, mixed_filament_id, swatch_color, show_gradient, gradient_from, gradient_to, row_bg_used](wxPaintEvent&) {
             wxPaintDC pdc(swatch);
             wxGCDC dc(pdc);
             dc.SetBackground(wxBrush(row_bg_used));
@@ -26197,7 +26869,13 @@ void Sidebar::update_mixed_filament_panel(bool sync_manager)
             wxSize ws = swatch->GetSize();
             dc.SetBrush(wxBrush(swatch_color));
             dc.SetPen(*wxTRANSPARENT_PEN);
-            dc.DrawRoundedRectangle(0, 0, ws.x, ws.y, 3);
+            wxGraphicsContext *gc = dc.GetGraphicsContext();
+            if (show_gradient && gc != nullptr) {
+                gc->SetBrush(gc->CreateLinearGradientBrush(0, 0, ws.x, 0, gradient_from, gradient_to));
+                gc->DrawRoundedRectangle(0, 0, ws.x, ws.y, 3);
+            } else {
+                dc.DrawRoundedRectangle(0, 0, ws.x, ws.y, 3);
+            }
             int luminance = (swatch_color.Red() * 299 + swatch_color.Green() * 587 + swatch_color.Blue() * 114) / 1000;
             dc.SetTextForeground(luminance < 140 ? *wxWHITE : *wxBLACK);
             dc.SetFont(wxFont(8, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_BOLD));

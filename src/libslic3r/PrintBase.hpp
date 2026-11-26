@@ -41,6 +41,7 @@ enum StringExceptionType {
     STRING_EXCEPT_SEQ_PRINT_TOO_TALL = 21,
     STRING_EXCEPT_SEQ_PRINT_EXCLUSION_AREA_CONFLICT = 22,
     STRING_EXCEPT_PROCESS_PARAMETER_MUTEX = 23,
+    STRING_EXCEPT_PRIME_TOWER_OUTSIDE_PLATE = 24,
     STRING_EXCEPT_COUNT
 };
 
@@ -715,6 +716,8 @@ protected:
         { return m_state.invalidate_multiple(il.begin(), il.end(), PrintObjectBase::cancel_callback(m_print)); }
     bool            invalidate_all_steps()
         { return m_state.invalidate_all(PrintObjectBase::cancel_callback(m_print)); }
+    bool            invalidate_steps_without_cancel(std::initializer_list<PrintObjectStepEnum> steps)
+        { return m_state.invalidate_multiple(steps.begin(), steps.end(), [](){}); }
     bool            invalidate_all_steps_without_cancel()
         { return m_state.invalidate_all([](){}); }
 

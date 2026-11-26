@@ -75,9 +75,10 @@ namespace GUI {
         { 0.00f, 0.50f, 0.00f, 1.0f },   // erSupportMaterialInterface
         { 0.00f, 0.25f, 0.00f, 1.0f },   // erSupportTransition
         { 0.70f, 0.89f, 0.67f, 1.0f },   // erWipeTower
-        { 1.00f, 0.49f, 0.22f, 1.0f },   // erSkinInfill
+        { 0.00f, 0.80f, 0.90f, 1.0f },   // erSkinInfill
         { 0.37f, 0.82f, 0.58f, 1.0f },   // erCustom
-        { 0.70f, 0.70f, 0.70f, 1.0f }    // erMixed
+        { 0.70f, 0.70f, 0.70f, 1.0f },   // erMixed
+        { 0.59f, 0.33f, 0.80f, 1.0f }    // erFloatingVerticalShell (internal solid infill)
     } };
 
     const std::vector<ColorRGBA> BaseRenderer::Options_Colors{{
@@ -767,11 +768,16 @@ void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id, int canvas_wi
     // center the text in the window by pushing down the first line
     const float f_lines_count = static_cast<float>(lines_count);
     ImGui::SetCursorPosY(0.5f * (wnd_height - f_lines_count * text_height - (f_lines_count - 1.0f) * style.ItemSpacing.y)+ pos.y);
-    static const ImVec4 LINE_NUMBER_COLOR = ImGuiWrapper::COL_ORANGE_LIGHT;
-    static const ImVec4 SELECTION_RECT_COLOR = ImGuiWrapper::COL_ORANGE_DARK;
-    static const ImVec4 COMMAND_COLOR = { 0.8f, 0.8f, 0.0f, 1.0f };
+    // Keep the light theme readable over the toolpath preview. The previous
+    // light orange/yellow colors had very little contrast against the translucent
+    // window and the model behind it.
+    const ImVec4 LINE_NUMBER_COLOR = m_is_dark ? ImGuiWrapper::COL_ORANGE_LIGHT : ImVec4{ 0.604f, 0.302f, 0.0f, 1.0f };
+    const ImVec4 SELECTION_FILL_COLOR = m_is_dark ? ImVec4{ 0.0f, 0.0f, 0.0f, 0.0f } : ImVec4{ 0.863f, 0.922f, 1.0f, 0.85f };
+    const ImVec4 SELECTION_RECT_COLOR = m_is_dark ? ImGuiWrapper::COL_ORANGE_DARK : ImVec4{ 0.157f, 0.471f, 0.784f, 1.0f };
+    const ImVec4 G_COMMAND_COLOR = m_is_dark ? ImVec4{ 0.8f, 0.8f, 0.0f, 1.0f } : ImVec4{ 0.0f, 0.439f, 0.373f, 1.0f };
+    const ImVec4 M_COMMAND_COLOR = m_is_dark ? ImVec4{ 0.8f, 0.8f, 0.0f, 1.0f } : ImVec4{ 0.027f, 0.373f, 0.722f, 1.0f };
     const ImVec4 PARAMETERS_COLOR = m_is_dark ? ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f } : ImVec4{ 0.0f, 0.0f, 0.0f, 1.0f };
-    const ImVec4 COMMENT_COLOR = m_is_dark ? ImVec4{ 0.7f, 0.7f, 0.7f, 1.0f } : ImVec4{ 0.0f, 0.0f, 0.0f, 0.7f };
+    const ImVec4 COMMENT_COLOR = m_is_dark ? ImVec4{ 0.7f, 0.7f, 0.7f, 1.0f } : ImVec4{ 0.357f, 0.392f, 0.439f, 1.0f };
 
     ImGuiWrapper& imgui = *wxGetApp().imgui();
     for (uint64_t id = start_id; id <= end_id; ++id) {
@@ -784,10 +790,12 @@ void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id, int canvas_wi
             const float pos_x = ImGui::GetCursorScreenPos().x;
             const float half_ItemSpacing_y = 0.5f * style.ItemSpacing.y;
             const float half_ItemSpacing_x = 0.5f * style.ItemSpacing.x;
-            ImGui::GetWindowDrawList()->AddRect({ pos_x, pos_y - half_ItemSpacing_y },
-                { pos_x+ImGui::GetCurrentWindow()->Size.x - half_ItemSpacing_x- 2*style.WindowPadding.x ,
-                pos_y + text_height + half_ItemSpacing_y },
-                ImGui::GetColorU32(SELECTION_RECT_COLOR));
+            const ImVec2 rect_min{ pos_x, pos_y - half_ItemSpacing_y };
+            const ImVec2 rect_max{ pos_x + ImGui::GetCurrentWindow()->Size.x - half_ItemSpacing_x - 2 * style.WindowPadding.x,
+                                   pos_y + text_height + half_ItemSpacing_y };
+            if (!m_is_dark)
+                ImGui::GetWindowDrawList()->AddRectFilled(rect_min, rect_max, ImGui::GetColorU32(SELECTION_FILL_COLOR));
+            ImGui::GetWindowDrawList()->AddRect(rect_min, rect_max, ImGui::GetColorU32(SELECTION_RECT_COLOR));
         }
 
         // render line number
@@ -807,7 +815,8 @@ void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id, int canvas_wi
 
         // render command
         if (!line.command.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, COMMAND_COLOR);
+            const bool is_m_command = line.command.front() == 'M' || line.command.front() == 'm';
+            ImGui::PushStyleColor(ImGuiCol_Text, is_m_command ? M_COMMAND_COLOR : G_COMMAND_COLOR);
             DispConfig().boldText(line.command, zoom);
             ImGui::PopStyleColor();
         }
@@ -2464,9 +2473,10 @@ void BaseRenderer::load(const GCodeProcessorResult& gcode_result, const Print& p
             if (!only_gcode)
             {
                 wxGetApp().notification_manager()->set_slicing_progress_hidden();
-                wxGetApp().process_msg_loop();
+                // Preview::load_print_as_fff() updates the layer slider after
+                // this load returns. Pumping events here lets a paint callback
+                // write the old slider range into the newly loaded layers.
             }
-            m_bLoaded = true;
         });
 
     //BBS: add logs
@@ -2596,6 +2606,7 @@ void BaseRenderer::load(const GCodeProcessorResult& gcode_result, const Print& p
 
     m_toolpath_outside_result = gcode_result.toolpath_outside_result;
 
+    m_bLoaded = true;
     //BBS: add mutex for protection of gcode result
     gcode_result.unlock();
     {
@@ -2792,6 +2803,7 @@ void BaseRenderer::reset_shell()
 
 void BaseRenderer::reset()
 {
+    m_bLoaded = false;
     //BBS: should also reset the result id
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": current result id %1% ")%m_last_result_id;
     m_last_result_id = -1;
@@ -3003,7 +3015,49 @@ void BaseRenderer::update_marker_curr_move()
 void BaseRenderer::load_shells(const Print& print, bool initialized, bool force_previewing)
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": initialized=%1%, force_previewing=%2%")%initialized %force_previewing;
+    // Model shells may stay cached while a parameter edit invalidates toolpaths.
+    // Refresh the tower from the current plate configuration even before the
+    // background Print has applied that edit.
+    auto refresh_tower_shell = [&]() {
+        auto& volumes = m_shells.volumes.volumes;
+        for (auto it = volumes.begin(); it != volumes.end();) {
+            if ((*it)->is_wipe_tower) {
+                m_shells.volumes.release_volume(*it);
+                delete *it;
+                it = volumes.erase(it);
+            } else
+                ++it;
+        }
+        Plater* plater = wxGetApp().plater();
+        PartPlate* plate = plater->get_partplate_list().get_plate(print.get_plate_index());
+        if (plate && !plate->is_slice_result_valid() && plate->printable_instance_size() > 0 &&
+            wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() == ptFFF) {
+            DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+            config.apply(*plate->config());
+            if (config.opt_bool("enable_prime_tower") &&
+                (config.opt_enum<PrintSequence>("print_sequence") != PrintSequence::ByObject || plate->printable_instance_size() == 1)) {
+                const auto preview = plater->request_wipe_tower_preview(plate->get_index(), plate->wipe_tower_preview_input(config), true);
+                if (preview && !preview->tower_mesh.empty()) {
+                    const int plate_idx = print.get_plate_index();
+                    const Vec3d origin = plate->get_origin();
+                    const int volume_idx = m_shells.volumes.load_wipe_tower_preview(1000 + plate_idx,
+                        float(config.option<ConfigOptionFloats>("wipe_tower_x")->get_at(plate_idx) + origin.x()),
+                        float(config.option<ConfigOptionFloats>("wipe_tower_y")->get_at(plate_idx) + origin.y()),
+                        *preview, float(config.opt_float("wipe_tower_rotation_angle")));
+                    GLVolume* volume = volumes[volume_idx];
+                    volume->zoom_to_volumes = false;
+                    volume->color.a(0.5f);
+                    volume->force_native_color = true;
+                    volume->set_render_color();
+                }
+            }
+        }
+        m_shell_bounding_box = BoundingBoxf3();
+        for (const GLVolume* volume : volumes)
+            m_shell_bounding_box.merge(volume->transformed_bounding_box());
+    };
     if ((print.id().id == m_shells.print_id)&&(print.get_modified_count() == m_shells.print_modify_count)) {
+        refresh_tower_shell();
         //BBS: update force previewing logic
         if (force_previewing)
             m_shells.previewing = force_previewing;
@@ -3076,27 +3130,7 @@ void BaseRenderer::load_shells(const Print& print, bool initialized, bool force_
         object_count++;
     }
 
-    // Orca: disable wipe tower shell
-    // if (wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() == ptFFF) {
-        //     // BBS: adds wipe tower's volume
-        //     std::vector<unsigned int> print_extruders = print.extruders(true);
-        //     int extruders_count = print_extruders.size();
-
-        //     const double max_z = print.objects()[0]->model_object()->get_model()->bounding_box().max(2);
-        //     const PrintConfig& config = print.config();
-        //     if (config.enable_prime_tower &&
-            //         (print.enable_timelapse_print() || (extruders_count > 1 && (config.print_sequence == PrintSequence::ByLayer)))) {
-            //         const float depth = print.wipe_tower_data(extruders_count).depth;
-            //         const float brim_width = print.wipe_tower_data(extruders_count).brim_width;
-
-            //         int plate_idx = print.get_plate_index();
-            //         Vec3d plate_origin = print.get_plate_origin();
-            //         double wipe_tower_x = config.wipe_tower_x.get_at(plate_idx) + plate_origin(0);
-            //         double wipe_tower_y = config.wipe_tower_y.get_at(plate_idx) + plate_origin(1);
-            //         m_shells.volumes.load_wipe_tower_preview(1000, wipe_tower_x, wipe_tower_y, config.prime_tower_width, depth, max_z, config.wipe_tower_rotation_angle,
-                //             !print.is_step_done(psWipeTower), brim_width, initialized);
-        //     }
-    // }
+    refresh_tower_shell();
 
     // remove modifiers
     while (true) {
@@ -3629,7 +3663,9 @@ void BaseRenderer::render_legend(int canvas_width, int canvas_height)
                        m_filament_diameters, m_filament_densities, m_fold_icon_svg_texture);
 
     auto wcfg = helper.prepare(m_fold, m_contentWidth);
-    // wcfg.bgalpha = 5/100.f;
+    // A nearly opaque light background prevents the model/toolpath colors from
+    // reducing G-code text contrast. Preserve the existing dark-theme opacity.
+    wcfg.bgalpha = m_is_dark ? 0.2f : 0.95f;
     DispConfig().processWindows(
         "gcode_legend",
         [&]() {

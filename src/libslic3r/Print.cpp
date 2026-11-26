@@ -20,6 +20,7 @@
 #include "Thread.hpp"
 #include "Time.hpp"
 #include "GCode.hpp"
+#include "FDM/WipeTowerTiming.hpp"
 #include "GCode/WipeTower.hpp"
 #include "GCode/WipeTower2.hpp"
 #include "libslic3r/FDM/WipeTowerCreality.hpp"
@@ -227,7 +228,9 @@ static void replace_skeletons_for_flush_volume(Print& print, coordf_t print_z, f
 void mark_skeleton_flush_extrusions_for_tool_ordering(Print& print, ToolOrdering& tool_ordering)
 {
     const bool solid_skeleton_mode = print.has_prime_volume_solid_skeleton();
-    const bool layer_filament_wipe_packing_mode = flush_into_skeleton_packing_mode_enabled(print);
+    const bool layer_filament_wipe_packing_mode =
+        no_wipe_tower_no_purge_mode_enabled(print) ||
+        flush_into_skeleton_packing_mode_enabled(print);
     if ((!print.config().multicolor_method.value && !solid_skeleton_mode && !layer_filament_wipe_packing_mode) || print.has_wipe_tower() ||
         (!solid_skeleton_mode && !layer_filament_wipe_packing_mode &&
          !creality::is_k2_series_printer_from_string(print.config().printer_model.value)))
@@ -242,12 +245,13 @@ void mark_skeleton_flush_extrusions_for_tool_ordering(Print& print, ToolOrdering
     if (number_of_extruders == 0 || (!has_per_nozzle_matrices && !has_legacy_matrix))
         return;
     const float flush_multiplier = float(print.config().flush_multiplier.value);
-    auto required_flush_volume = [&](unsigned int old_extruder, unsigned int new_extruder) {
+    auto required_flush_volume = [&](coordf_t print_z, unsigned int old_extruder, unsigned int new_extruder) {
         if (old_extruder >= number_of_extruders || new_extruder >= number_of_extruders)
             return 0.f;
         const size_t target_nozzle = std::min<size_t>(get_physical_nozzle_index(print.config(), new_extruder), nozzle_count - 1);
         const size_t matrix_offset = has_per_nozzle_matrices ? target_nozzle * block_size : 0;
-        return float(flush_matrix[matrix_offset + old_extruder * number_of_extruders + new_extruder]) * flush_multiplier;
+        const float matrix_volume = float(flush_matrix[matrix_offset + old_extruder * number_of_extruders + new_extruder]) * flush_multiplier;
+        return std::max(matrix_volume, print.no_tower_thermal_purge_volume(print_z, old_extruder, new_extruder));
     };
 
 
@@ -327,7 +331,7 @@ void mark_skeleton_flush_extrusions_for_tool_ordering(Print& print, ToolOrdering
                 const unsigned int purge_new_extruder = layer_tools.extruders[purge_idx + 1];
                 if (purge_old_extruder >= number_of_extruders || purge_new_extruder >= number_of_extruders)
                     continue;
-                const float purge_volume = required_flush_volume(purge_old_extruder, purge_new_extruder);
+                const float purge_volume = required_flush_volume(layer_tools.print_z, purge_old_extruder, purge_new_extruder);
                 max_layer_purge_volume = std::max(max_layer_purge_volume, purge_volume);
             }
             if (max_layer_purge_volume > EPSILON)
@@ -339,7 +343,7 @@ void mark_skeleton_flush_extrusions_for_tool_ordering(Print& print, ToolOrdering
             if (entry_old_extruder != entry_new_extruder &&
                 entry_old_extruder < number_of_extruders && entry_new_extruder < number_of_extruders &&
                 print.layer_filament_wipe_packing_uses_infill(layer_tools.print_z, entry_old_extruder, entry_new_extruder)) {
-                const float purge_volume = required_flush_volume(entry_old_extruder, entry_new_extruder);
+                const float purge_volume = required_flush_volume(layer_tools.print_z, entry_old_extruder, entry_new_extruder);
                 if (purge_volume > EPSILON)
                     layer_tools.wiping_extrusions().mark_wiping_extrusions(print, entry_old_extruder, entry_new_extruder,
                                                                             purge_volume, purge_volume, true, false, true, true, true);
@@ -351,7 +355,7 @@ void mark_skeleton_flush_extrusions_for_tool_ordering(Print& print, ToolOrdering
             const unsigned int entry_new_extruder = layer_tools.extruders.front();
             if (entry_old_extruder != entry_new_extruder &&
                 entry_old_extruder < number_of_extruders && entry_new_extruder < number_of_extruders) {
-                const float purge_volume = required_flush_volume(entry_old_extruder, entry_new_extruder);
+                const float purge_volume = required_flush_volume(layer_tools.print_z, entry_old_extruder, entry_new_extruder);
                 if (purge_volume > EPSILON)
                     layer_tools.wiping_extrusions().mark_wiping_extrusions(print, entry_old_extruder, entry_new_extruder,
                                                                             purge_volume, purge_volume, true, false, true, true);
@@ -371,7 +375,7 @@ void mark_skeleton_flush_extrusions_for_tool_ordering(Print& print, ToolOrdering
 
                 float purge_volume = solid_skeleton_mode ?
                                          float(print.config().prime_volume.value) :
-                                         required_flush_volume(old_extruder, new_extruder);
+                                         required_flush_volume(layer_tools.print_z, old_extruder, new_extruder);
                 if (purge_volume <= EPSILON)
                     continue;
                 layer_tools.wiping_extrusions().mark_wiping_extrusions(print, old_extruder, new_extruder, purge_volume,
@@ -395,12 +399,13 @@ bool lockedzag_skin_depth_needs_actual_replan(const PrintObject& object, const P
         return false;
 
     const bool solid_skeleton_mode = object.print()->has_prime_volume_solid_skeleton();
+    const bool no_wipe_tower_no_purge_mode = no_wipe_tower_no_purge_mode_enabled(*object.print());
     const bool skeleton_packing_mode = flush_into_skeleton_packing_mode_enabled(*object.print());
-    if (!solid_skeleton_mode && !skeleton_packing_mode &&
+    if (!solid_skeleton_mode && !no_wipe_tower_no_purge_mode && !skeleton_packing_mode &&
         !creality::is_k2_series_printer_from_string(object.print()->config().printer_model.value))
         return false;
 
-    if (skeleton_packing_mode)
+    if (no_wipe_tower_no_purge_mode || skeleton_packing_mode)
         return region_config.sparse_infill_density.value > 0;
 
     return (region_config.sparse_infill_pattern.value == ipLockedZag || solid_skeleton_mode) &&
@@ -652,6 +657,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "slow_down_min_speed",
         "max_volumetric_extrusion_rate_slope",
         "max_volumetric_extrusion_rate_slope_segment_length",
+        "extrusion_rate_smoothing_external_perimeter_only",
         "reduce_infill_retraction",
         "filename_format",
         "retraction_minimum_travel",
@@ -666,9 +672,11 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "retract_lift_enforce",
         "retract_restart_extra",
         "retract_restart_extra_toolchange",
+        "no_prime_tower_retract_restart_extra",
         //"retraction_speed",
         "use_firmware_retraction",
         "slow_down_layer_time",
+        "wait_for_temperature_after_toolchange",
         "standby_temperature_delta",
         "preheat_temperature_delta",
         "preheat_time",
@@ -676,6 +684,9 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "machine_start_gcode",
         "filament_start_gcode",
         "change_filament_gcode",
+        "time_flush_interval",
+        "filament_pre_flush_speed_ratio",
+        "time_flush_gcode",
         "wipe",
         // BBS
         "wipe_distance",
@@ -749,6 +760,9 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             // These options only affect G-code export or they are just notes without influence on the generated G-code,
             // so there is nothing to invalidate.
             steps.emplace_back(psGCodeExport);
+            // Tower extrusion speeds are cached before G-code export.
+            if (opt_key == "filament_pre_flush_speed_ratio")
+                steps.emplace_back(psWipeTower);
         } else if (steps_ignore.find(opt_key) != steps_ignore.end()) {
             // These steps have no influence on the G-code whatsoever. Just ignore them.
         } else if (
@@ -788,6 +802,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "mixed_filament_surface_indentation"
             || opt_key == "mixed_filament_definitions"
             || opt_key == "enable_mixed_color_sublayer"
+            || opt_key == "mixed_color_min_sublayer_height"
             // Spiral Vase forces different kind of slicing than the normal model:
             // In Spiral Vase mode, holes are closed and only the largest area contour is kept at each layer.
             // Therefore toggling the Spiral Vase on / off requires complete reslicing.
@@ -800,6 +815,9 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "chamber_temperature"
             || opt_key == "nozzle_temperature_initial_layer"
             || opt_key == "filament_minimal_purge_on_wipe_tower"
+            || opt_key == "filament_pre_flush_tower_time"
+            || opt_key == "filament_pre_flush_tower_volume"
+            || opt_key == "filament_pre_flush_volume"
             || opt_key == "filament_max_volumetric_speed"
             || opt_key == "filament_loading_speed"
             || opt_key == "filament_loading_speed_start"
@@ -833,11 +851,14 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "prime_tower_brim_width"
             || opt_key == "first_layer_print_sequence"
             || opt_key == "other_layers_print_sequence"
-            || opt_key == "other_layers_print_sequence_nums" 
+            || opt_key == "other_layers_print_sequence_nums"
+            || opt_key == "first_layer_sequence_choice"
+            || opt_key == "other_layers_sequence_choice"
             || opt_key == "wipe_tower_bridging"
             || opt_key == "wipe_tower_extra_flow" 
             || opt_key == "filament_adhesiveness_category"
             || opt_key == "wipe_tower_no_sparse_layers"
+            || opt_key == "wipe_tower_extra_interlayer_wipe_layers"
             || opt_key == "flush_volumes_matrix"
             || opt_key == "flush_multiplier"
             || opt_key == "prime_volume"
@@ -859,8 +880,10 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "wipe_tower_extra_spacing"
             || opt_key == "prime_tower_start_ironing"
             || opt_key == "prime_tower_start_offset"
+            || opt_key == "prime_tower_toolchange_at_start"
             || opt_key == "prime_tower_enhance_type"
             || opt_key == "prime_tower_corner_rib_length"
+            || opt_key == "prime_tower_fillet_wall"
             || opt_key == "wipe_tower_max_purge_speed"
             || opt_key == "wipe_tower_filament"
             || opt_key == "wiping_volumes_extruders"
@@ -872,14 +895,17 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "retraction_speed"
             || opt_key == "initial_layer_travel_acceleration"
             ) {
+            const bool no_tower_skin_color_changed =
+                (opt_key == "filament_colour" || opt_key == "default_filament_colour") &&
+                no_wipe_tower_no_purge_mode_enabled(*this);
             if (opt_key == "enable_prime_tower" || opt_key == "flush_into_solid_skeleton" || opt_key == "prime_volume" ||
-                opt_key == "filament_minimal_purge_on_wipe_tower") {
-                if (opt_key == "enable_prime_tower") {
+                opt_key == "filament_minimal_purge_on_wipe_tower" || no_tower_skin_color_changed) {
+                if (opt_key == "enable_prime_tower" || no_tower_skin_color_changed) {
                     // Infill is rebuilt before psWipeTower, so discard no-tower planning data here.
                     this->clear_lockedzag_skin_infill_depths();
                 }
                 for (PrintObject* object : m_objects)
-                    object->invalidate_step(posInfill);
+                    invalidated |= object->invalidate_step(posInfill);
             }
             steps.emplace_back(psWipeTower);
             steps.emplace_back(psSkirtBrim);
@@ -997,7 +1023,7 @@ void Print::release_previous_slice_memory()
         }
         // Only drop lslices (and the Layer objects that own perimeters / infill)
         // when slice geometry will be rebuilt. Wall-loop or infill-density changes
-        // keep posSlice done — keep those layers.
+        // keep posSlice done ??? keep those layers.
         if (!obj->is_step_done(posSlice)) {
             obj->clear_layers();
             obj->firstLayerObjSliceByVolume = {};
@@ -1511,7 +1537,7 @@ const float* Print::lockedzag_skin_infill_depth(const LayerRegion& layer_region,
 
 const float* Print::layer_filament_wipe_packing_sparse_infill_density(const LayerRegion& /*layer_region*/, const Surface& surface) const
 {
-    if (!flush_into_skeleton_packing_mode_enabled(*this))
+    if (!no_wipe_tower_no_purge_mode_enabled(*this) && !flush_into_skeleton_packing_mode_enabled(*this))
         return nullptr;
     auto it = m_layer_filament_wipe_packing_sparse_infill_densities.find(&surface);
     return it == m_layer_filament_wipe_packing_sparse_infill_densities.end() ? nullptr : &it->second;
@@ -1519,8 +1545,17 @@ const float* Print::layer_filament_wipe_packing_sparse_infill_density(const Laye
 
 bool Print::layer_filament_wipe_packing_force_plain_infill(const LayerRegion& /*layer_region*/, const Surface& surface) const
 {
-    return flush_into_skeleton_packing_mode_enabled(*this) &&
+    return (no_wipe_tower_no_purge_mode_enabled(*this) || flush_into_skeleton_packing_mode_enabled(*this)) &&
            m_layer_filament_wipe_packing_plain_infill_surfaces.find(&surface) != m_layer_filament_wipe_packing_plain_infill_surfaces.end();
+}
+
+float Print::no_tower_thermal_purge_volume(coordf_t print_z, unsigned int old_extruder, unsigned int new_extruder) const
+{
+    if (m_no_tower_thermal_purge_volumes.empty())
+        return 0.f;
+    const auto key = FillTower::layer_filament_wipe_packing_transition_key(print_z, old_extruder, new_extruder);
+    const auto it = m_no_tower_thermal_purge_volumes.find(key);
+    return it == m_no_tower_thermal_purge_volumes.end() ? 0.f : it->second;
 }
 
 bool Print::layer_filament_wipe_packing_uses_infill(coordf_t print_z, unsigned int old_extruder, unsigned int new_extruder) const
@@ -1556,7 +1591,12 @@ bool Print::update_lockedzag_skin_infill_depths_from_actual(const ToolOrdering& 
 
     const bool skeleton_packing_mode = flush_into_skeleton_packing_mode_enabled(*this);
 
-    if (skeleton_packing_mode) {
+    const bool no_wipe_tower_no_purge_mode = no_wipe_tower_no_purge_mode_enabled(*this);
+    BOOST_LOG_TRIVIAL(warning) << "[NO_WIPE_TRACE] update begin density_search=" << perform_density_search
+                               << " layers=" << std::distance(tool_ordering.begin(), tool_ordering.end())
+                               << " no_wipe=" << no_wipe_tower_no_purge_mode
+                               << " skeleton_packing=" << skeleton_packing_mode;
+    if (no_wipe_tower_no_purge_mode || skeleton_packing_mode) {
         const FillTower::LayerFilamentWipePackingPlan plan =
             FillTower::plan_layer_filament_wipe_packing(
                 *this,
@@ -1580,31 +1620,54 @@ bool Print::update_lockedzag_skin_infill_depths_from_actual(const ToolOrdering& 
             m_layer_filament_wipe_packing_plain_infill_surfaces = plan.plain_infill_surfaces;
             m_layer_filament_wipe_packing_infill_transitions.clear();
             m_layer_filament_wipe_packing_transition_region_volumes.clear();
+            BOOST_LOG_TRIVIAL(warning) << "[NO_WIPE_TRACE] density result skin=" << m_lockedzag_surface_skin_infill_depths.size()
+                                       << " densities=" << m_layer_filament_wipe_packing_sparse_infill_densities.size()
+                                       << " transitions=0 region_volumes=0 changed=" << changed;
             return changed;
         }
 
-        std::map<const Surface*, float> merged_skin_depths = m_lockedzag_surface_skin_infill_depths;
-        for (const auto& entry : plan.skin_depths) {
-            if (entry.first == nullptr || entry.second <= EPSILON)
-                continue;
-            auto existing = merged_skin_depths.find(entry.first);
-            if (existing == merged_skin_depths.end())
-                merged_skin_depths.emplace(entry.first, entry.second);
-            else
-                existing->second = std::max(existing->second, entry.second);
+        // No-tower skin is an exact assignment/UI/host-color result, including
+        // zero. An older positive value must not survive confirmation.
+        std::map<const Surface*, float> merged_skin_depths = no_wipe_tower_no_purge_mode ?
+            plan.skin_depths : m_lockedzag_surface_skin_infill_depths;
+        if (!no_wipe_tower_no_purge_mode) {
+            for (const auto& entry : plan.skin_depths) {
+                if (entry.first == nullptr || entry.second <= EPSILON)
+                    continue;
+                auto existing = merged_skin_depths.find(entry.first);
+                if (existing == merged_skin_depths.end())
+                    merged_skin_depths.emplace(entry.first, entry.second);
+                else
+                    existing->second = std::max(existing->second, entry.second);
+            }
         }
 
         const bool skin_depths_changed =
             !m_lockedzag_skin_infill_depths.empty() ||
             merged_skin_depths != m_lockedzag_surface_skin_infill_depths;
+        const bool density_plan_changed = no_wipe_tower_no_purge_mode &&
+            (plan.sparse_infill_densities != m_layer_filament_wipe_packing_sparse_infill_densities ||
+             plan.plain_infill_surfaces != m_layer_filament_wipe_packing_plain_infill_surfaces);
         m_layer_filament_wipe_packing_blocked_transitions = plan.external_flush_transitions;
         m_lockedzag_skin_infill_depths.clear();
         m_lockedzag_surface_skin_infill_depths = std::move(merged_skin_depths);
-        m_layer_filament_wipe_packing_sparse_infill_densities.clear();
-        m_layer_filament_wipe_packing_plain_infill_surfaces.clear();
+        if (no_wipe_tower_no_purge_mode) {
+            // Freeze the densities of confirmed receivers, but release trial
+            // densification and restore ordinary infill in unused regions.
+            m_layer_filament_wipe_packing_sparse_infill_densities = plan.sparse_infill_densities;
+            m_layer_filament_wipe_packing_plain_infill_surfaces = plan.plain_infill_surfaces;
+        } else {
+            m_layer_filament_wipe_packing_sparse_infill_densities.clear();
+            m_layer_filament_wipe_packing_plain_infill_surfaces.clear();
+        }
         m_layer_filament_wipe_packing_infill_transitions = plan.infill_transitions;
         m_layer_filament_wipe_packing_transition_region_volumes = plan.transition_region_volumes;
-        return skin_depths_changed;
+        BOOST_LOG_TRIVIAL(warning) << "[NO_WIPE_TRACE] confirmation result skin=" << m_lockedzag_surface_skin_infill_depths.size()
+                                   << " densities=" << m_layer_filament_wipe_packing_sparse_infill_densities.size()
+                                   << " transitions=" << m_layer_filament_wipe_packing_infill_transitions.size()
+                                   << " region_volumes=" << m_layer_filament_wipe_packing_transition_region_volumes.size()
+                                   << " skin_changed=" << skin_depths_changed;
+        return skin_depths_changed || density_plan_changed;
     }
     auto required_flush_volume = [&](unsigned int old_extruder, unsigned int new_extruder) {
         return flush_volume_from_matrix(this->config(),
@@ -1670,7 +1733,7 @@ bool Print::update_lockedzag_skin_infill_depths_from_actual(const ToolOrdering& 
             const LayerTools& layer_tools = tool_ordering.tools_for_layer(layer->print_z);
             const WipingExtrusions& wiping_extrusions = layer_tools.wiping_extrusions();
 
-            if (skeleton_packing_mode) {
+            if (no_wipe_tower_no_purge_mode || skeleton_packing_mode) {
                 std::map<unsigned int, float> required_flush_by_new_extruder;
                 auto add_transition_pair = [&](unsigned int old_extruder, unsigned int new_extruder) {
                     if (old_extruder == (unsigned int)-1 || new_extruder == (unsigned int)-1 || old_extruder == new_extruder)
@@ -1894,8 +1957,14 @@ bool Print::update_lockedzag_skin_infill_depths_from_actual(const ToolOrdering& 
 }
 void Print::rebuild_lockedzag_infill_after_skin_replan()
 {
-    for (PrintObject* object : m_objects)
+    for (PrintObject* object : m_objects) {
         object->rebuild_lockedzag_infill_after_skin_replan();
+        // No-tower budgets and target splitting must use the final trajectories.
+        // Rebuilt infill bypasses the already completed simplification stage.
+        if (no_wipe_tower_no_purge_mode_enabled(*this))
+            for (Layer* layer : object->layers())
+                layer->simplify_infill_extrusion_path();
+    }
 }
 
 //BBS
@@ -2066,7 +2135,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
 #if 0 //do not sort anymore, use the order in object list
     auto bed_points = get_bed_shape(print_config);
     float bed_width = bed_points[1].x() - bed_points[0].x();
-    // 如果扩大以后的多边形的距离小于这个值，就需要严格保证从左到右的打印顺序，否则会撞工具头右侧
+    // ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     float unsafe_dist = scale_(print_config.extruder_clearance_max_radius.value - print_config.extruder_clearance_radius.value);
     struct VecHash
     {
@@ -2100,7 +2169,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
                 auto inter_max = std::min(ly2, ry2);
                 auto inter_y   = inter_max - inter_min;
 
-                // 如果y方向的重合超过轮廓的膨胀量，说明两个物体在一行，应该先打左边的物体，即先比较二者的x坐标。
+                // ??????y???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????x?????????
                 if (inter_y > scale_(0.5 * print.config().extruder_clearance_radius.value)) {
                     if (std::max(rx1 - lx2, lx1 - rx2) < unsafe_dist) {
                         if (lx1 > rx1) {
@@ -2115,13 +2184,13 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
                     }
                 }
                 if (l.height > hc1 && r.height < hc1) {
-                    // 当前物体超过了顶盖高度，必须后打
+                    // ????????????????????????????????????????????????
                     left_right_pair.insert({j, i});
                     BOOST_LOG_TRIVIAL(debug) << "height>hc1, print_instance " << r.print_instance->model_instance->get_object()->name << "(" << r.arrange_score << ")"
                                              << " -> " << l.print_instance->model_instance->get_object()->name << "(" << l.arrange_score << ")";
                 }
                 else if (l.height > hc2 && l.height > r.height && l.arrange_score<r.arrange_score) {
-                    // 如果当前物体的高度超过滑杆，且比r高，就给它加一点代价，尽量让高的物体后打（只有物体高度超过滑杆时才有必要按高度来）
+                    // ????????????????????????????????????????????????r???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
                     if (l.arrange_score < r.arrange_score)
                         l.arrange_score = r.arrange_score + 10;
                     BOOST_LOG_TRIVIAL(debug) << "height>hc2, print_instance " << inst.print_instance->model_instance->get_object()->name
@@ -2131,8 +2200,8 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
             }
         }
     }
-    // 多做几次代价传播，因为前一次有些值没有更新。
-    // TODO 更好的办法是建立一颗树，一步到位。不过我暂时没精力搞，先就这样吧
+    // ??????????????????????????????????????????????????????????????????
+    // TODO ????????????????????????????????????????????????????????????????????????????????????????????????
     for (int k=0;k<5;k++)
     for (auto p : left_right_pair) {
         auto &l = print_instance_with_bounding_box[p(0)];
@@ -2200,7 +2269,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
         for (int k = 0; k < print_instance_count; k++)
         {
             auto inst = print_instance_with_bounding_box[k].print_instance;
-            // 只需要考虑喷嘴到滑杆的偏移量，这个比整个工具头的碰撞半径要小得多
+            // ????????????????????????????????????????????????????????????????????????????????????????????????
             auto bbox = print_instance_with_bounding_box[k].bounding_box.inflated(-scale_(0.5 * print.config().extruder_clearance_radius.value));
             auto iy1 = bbox.min.y();
             auto iy2 = bbox.max.y();
@@ -2256,8 +2325,115 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
     return single_object_exception;
 }
 
+static Polygon placed_tower_footprint(const Print& print, const TriangleMesh& tower, const TriangleMesh& brim)
+{
+    Points points = tower.convex_hull().points;
+    append(points, brim.convex_hull().points);
+    Polygon footprint = Geometry::convex_hull(std::move(points));
+    const PrintConfig& config = print.config();
+    const int plate_index = print.get_plate_index();
+    footprint.rotate(Geometry::deg2rad(config.wipe_tower_rotation_angle.value));
+    footprint.translate(Point::new_scale(config.wipe_tower_x.get_at(plate_index), config.wipe_tower_y.get_at(plate_index)));
+    return footprint;
+}
+
+static StringObjectException validate_tower_on_plate(const Print& print, const Polygon& footprint)
+{
+    if (!footprint.empty() && !diff(footprint, Polygon::new_scale(print.config().printable_area.values)).empty())
+        return {L("The prime tower extends outside the printable area. Move it inside the plate or reduce its size."), nullptr, "", STRING_EXCEPT_PRIME_TOWER_OUTSIDE_PLATE};
+    return {};
+}
+
+static std::optional<Polygon> wipe_tower_validation_footprint(const Print& print, const WipeTowerPreviewLookup& lookup = {})
+{
+    if ((!print.has_wipe_tower() && !print.needs_timelapse_tower()) ||
+        (print.config().print_sequence == PrintSequence::ByObject && print.num_object_instances() != 1))
+        return Polygon{};
+    if (print.is_step_done(psWipeTower)) {
+        const auto& tower_data = print.wipe_tower_data();
+        if (tower_data.tool_changes.empty())
+            return Polygon{};
+        if (tower_data.wipe_tower_mesh_data) {
+            const auto& mesh = *tower_data.wipe_tower_mesh_data;
+            return placed_tower_footprint(print, mesh.real_wipe_tower_mesh, mesh.real_brim_mesh);
+        }
+        // The legacy generators report the sliced brim corners in scene coordinates.
+        Polygon footprint(print.first_layer_wipe_tower_corners(false));
+        const Vec3d origin = print.get_plate_origin();
+        footprint.translate(Point::new_scale(-origin.x(), -origin.y()));
+        return footprint;
+    }
+    const PrintConfig& config = print.config();
+    const int plate_index = print.get_plate_index();
+    double height = 0., layer_height = std::numeric_limits<double>::max(), max_layer_height = 0.;
+    const MixedFilamentManager& mixed = print.mixed_filament_manager();
+    const auto physical_set = print.used_physical_extruders();
+    const std::vector<unsigned int> physical_ids(physical_set.begin(), physical_set.end());
+    std::map<unsigned int, double> physical_max_z;
+    auto include_layer_height = [&](double value) {
+        if (std::isfinite(value) && value > EPSILON) {
+            layer_height = std::min(layer_height, value);
+            max_layer_height = std::max(max_layer_height, value);
+        }
+    };
+    for (const PrintObject* object : print.objects()) {
+        const double object_height = unscaled<double>(object->max_z());
+        height = std::max(height, object_height);
+        include_layer_height(object->config().layer_height.value);
+        std::vector<unsigned int> extruders = object->object_extruders();
+        for (const PrintRegion& region : object->all_regions())
+            region.collect_object_printing_extruders(print, extruders);
+        for (const auto& range : object->model_object()->layer_config_ranges) {
+            if (const auto* option = range.second.option("extruder"))
+                if (option->getInt() > 0)
+                    extruders.push_back(unsigned(option->getInt() - 1));
+            if (const auto* option = range.second.option("layer_height"))
+                include_layer_height(option->getFloat());
+        }
+        const auto& profile = object->model_object()->layer_height_profile.get();
+        for (size_t i = 1; i < profile.size(); i += 2)
+            include_layer_height(profile[i]);
+        if (object->has_support_material()) {
+            for (int id : {object->config().support_filament.value, object->config().support_interface_filament.value})
+                if (id > 0)
+                    extruders.push_back(unsigned(id - 1));
+        }
+        for (unsigned int& id : extruders)
+            ++id;
+        for (unsigned int id : mixed.expand_filament_usage(extruders, config.filament_diameter.size()).physical_filament_ids)
+            physical_max_z[id] = std::max(physical_max_z[id], object_height);
+    }
+    include_layer_height(config.initial_layer_print_height.value);
+    bool custom_toolchanges = false;
+    const auto custom = print.model().plates_custom_gcodes.find(plate_index);
+    if (custom != print.model().plates_custom_gcodes.end())
+        for (const auto& item : custom->second.gcodes)
+            custom_toolchanges |= item.type == CustomGCode::Type::ToolChange;
+    // Match the Prepare preview: a taller single-color object does not
+    // extend the tower beyond the last multi-color layer.
+    if (config.timelapse_type.value != TimelapseType::tlSmooth && !custom_toolchanges &&
+        physical_ids.size() >= 2 && physical_max_z.size() == physical_ids.size() &&
+        std::all_of(physical_ids.begin(), physical_ids.end(), [&](unsigned int id) { return physical_max_z.count(id) != 0; })) {
+        std::vector<double> heights;
+        for (unsigned int id : physical_ids)
+            heights.push_back(physical_max_z.at(id));
+        std::sort(heights.begin(), heights.end(), std::greater<double>());
+        const int extra_layers = config.wipe_tower_no_sparse_layers.value ? 1 :
+            std::max(1, config.wipe_tower_extra_interlayer_wipe_layers.value);
+        height = std::min(height, heights[1] + extra_layers * max_layer_height);
+    }
+    if (lookup) {
+        auto preview = lookup({config, physical_ids.size(), layer_height, height, physical_ids});
+        if (!preview)
+            return std::nullopt;
+        return placed_tower_footprint(print, preview->tower_mesh, preview->brim_mesh);
+    }
+    const auto preview = Print::estimate_wipe_tower_preview(config, physical_ids.size(), layer_height, height, physical_ids);
+    return placed_tower_footprint(print, preview.tower_mesh, preview.brim_mesh);
+}
+
 //BBS
-static StringObjectException layered_print_cleareance_valid(const Print &print, StringObjectException *warning)
+static StringObjectException layered_print_cleareance_valid(const Print &print, StringObjectException *warning, Polygon tower_footprint)
 {
     std::vector<const PrintInstance*> print_instances_ordered = sort_object_instances_by_model_order(print, true);
     if (print_instances_ordered.size() < 1)
@@ -2322,29 +2498,10 @@ static StringObjectException layered_print_cleareance_valid(const Print &print, 
         convex_hulls_other.emplace_back(convex_hull);
     }
 
-    //BBS: add the wipe tower check logic
-    const PrintConfig &       config   = print.config();
-    int                 filaments_count = print.extruders().size();
-    int                 plate_index = print.get_plate_index();
-    const Vec3d         plate_origin = print.get_plate_origin();
-    float               x            = config.wipe_tower_x.get_at(plate_index) + plate_origin(0);
-    float               y            = config.wipe_tower_y.get_at(plate_index) + plate_origin(1);
-    float               width        = config.prime_tower_width.value;
-    float               a            = config.wipe_tower_rotation_angle.value;
-    //float               v            = config.wiping_volume.value;
-
-    float        depth                     = print.wipe_tower_data(filaments_count).depth;
-    //float        brim_width                = print.wipe_tower_data(filaments_count).brim_width;
-
     Polygons convex_hulls_temp;
-    if (print.has_wipe_tower()) {
-        Polygon wipe_tower_convex_hull;
-        wipe_tower_convex_hull.points.emplace_back(scale_(x), scale_(y));
-        wipe_tower_convex_hull.points.emplace_back(scale_(x + width), scale_(y));
-        wipe_tower_convex_hull.points.emplace_back(scale_(x + width), scale_(y + depth));
-        wipe_tower_convex_hull.points.emplace_back(scale_(x), scale_(y + depth));
-        wipe_tower_convex_hull.rotate(a);
-        convex_hulls_temp.push_back(wipe_tower_convex_hull);
+    if (!tower_footprint.empty()) {
+        tower_footprint.translate(Point::new_scale(print_origin.x(), print_origin.y()));
+        convex_hulls_temp.push_back(std::move(tower_footprint));
     }
     if (!intersection(convex_hulls_other, convex_hulls_temp).empty()) {
         if (warning) {
@@ -2433,6 +2590,25 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
                                      std::vector<std::pair<Polygon, float>>* height_polygons,
                                      bool before_filament_mapping) const
 {
+    bool tower_pending = false;
+    return validate_impl(warning, collison_polygons, height_polygons, before_filament_mapping, {}, tower_pending);
+}
+
+std::optional<StringObjectException> Print::try_validate(StringObjectException *warning, Polygons* collison_polygons,
+                                     std::vector<std::pair<Polygon, float>>* height_polygons,
+                                     bool before_filament_mapping, const WipeTowerPreviewLookup& lookup) const
+{
+    bool tower_pending = false;
+    auto result = validate_impl(warning, collison_polygons, height_polygons, before_filament_mapping, lookup, tower_pending);
+    if (tower_pending)
+        return std::nullopt;
+    return result;
+}
+
+StringObjectException Print::validate_impl(StringObjectException* warning, Polygons* collison_polygons,
+    std::vector<std::pair<Polygon, float>>* height_polygons, bool before_filament_mapping,
+    const WipeTowerPreviewLookup& lookup, bool& tower_pending) const
+{
     const ConfigOptionBool* mixed_sublayer =
         full_print_config().option<ConfigOptionBool>("enable_mixed_color_sublayer");
     const bool mixed_sublayer_enabled = mixed_sublayer != nullptr && mixed_sublayer->value;
@@ -2441,8 +2617,14 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
             continue;
 
         bool scarf_enabled = false;
-        for (const PrintRegion& region : object->all_regions())
+        for (const PrintRegion& region : object->all_regions()) {
+            // Inspect effective region settings, including object/volume/layer
+            // overrides, before either GUI or CLI slicing reaches G-code export.
+            if (m_config.enable_arc_fitting.value && region.config().smooth_speed_discontinuity_area.value)
+                return {L("Arc fitting and smooth speed discontinuity area cannot be enabled at the same time. Disable one of them before slicing."),
+                        object->model_object(), "smooth_speed_discontinuity_area", STRING_EXCEPT_PROCESS_PARAMETER_MUTEX};
             scarf_enabled |= region.config().seam_slope_type.value != SeamScarfType::None;
+        }
 
         std::vector<std::string> active_modes;
         if (m_config.spiral_mode.value)
@@ -2539,6 +2721,15 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
                     nullptr, "wipe_tower_no_sparse_layers"};
     }
 
+    auto tower_footprint = wipe_tower_validation_footprint(*this, lookup);
+    if (!tower_footprint) {
+        tower_pending = true;
+        return {};
+    }
+    auto tower_error = validate_tower_on_plate(*this, *tower_footprint);
+    if (!tower_error.string.empty())
+        return tower_error;
+
     if (m_config.print_sequence == PrintSequence::ByObject) {
         if (m_config.timelapse_type == TimelapseType::tlSmooth) {
             StringObjectException except;
@@ -2557,7 +2748,7 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
     }
     else {
         //BBS
-        auto ret = layered_print_cleareance_valid(*this, warning);
+        auto ret = layered_print_cleareance_valid(*this, warning, std::move(*tower_footprint));
         if (!ret.string.empty()) {
             ret.type = STRING_EXCEPT_OBJECT_COLLISION_IN_LAYER_PRINT;
             return ret;
@@ -2816,7 +3007,7 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
 		double min_nozzle_diameter = std::numeric_limits<double>::max();
 		double max_nozzle_diameter = 0;
 		for (unsigned int extruder_id : extruders) {
-            // TODO: 混色默认取第一个挤出机的喷嘴直径，跟混色成员耗材无关
+            // TODO: ??????????????????????????????????????????????????????????????????????????????
 			double dmr = get_physical_nozzle_diameter(m_config, extruder_id);
 			min_nozzle_diameter = std::min(min_nozzle_diameter, dmr);
 			max_nozzle_diameter = std::max(max_nozzle_diameter, dmr);
@@ -3507,6 +3698,46 @@ void  PrintObject::copy_layers_from_shared_object()
     }
 }
 
+void PrintObject::copy_sliced_layers_and_perimeters(const PrintObject& source)
+{
+    // Called before infill preparation. Collections deep-copy their extrusion
+    // entities; regions and surfaces must have independent addresses for packing.
+    assert(m_shared_object == nullptr && !source.m_typed_slices);
+    this->clear_support_layers();
+    this->clear_layers();
+    m_layers.reserve(source.m_layers.size());
+    for (const Layer* source_layer : source.m_layers) {
+        Layer* layer = new Layer(*source_layer);
+        layer->m_regions.clear();
+        layer->m_object = this;
+        layer->lower_layer = m_layers.empty() ? nullptr : m_layers.back();
+        layer->upper_layer = nullptr;
+        if (layer->lower_layer != nullptr)
+            layer->lower_layer->upper_layer = layer;
+        m_layers.push_back(layer);
+        for (size_t i = 0; i < source_layer->regions().size(); ++i) {
+            LayerRegion* region = layer->add_region(&this->printing_region(i));
+            *region = *source_layer->regions()[i];
+            region->m_layer = layer;
+            region->m_region = &this->printing_region(i);
+            region->fills.clear();
+            region->skeleton_flush_density_replaced = false;
+        }
+    }
+    m_typed_slices = false;
+    firstLayerObjSliceByVolume = source.firstLayerObjSliceByVolume;
+    firstLayerObjSliceByGroups = source.firstLayerObjSliceByGroups;
+    this->update_slicing_parameters();
+    if (this->set_started(posSlice)) {
+        this->publish_zaa_incompatibility_warning();
+        this->set_done(posSlice);
+    }
+    if (this->set_started(posPerimeters))
+        this->set_done(posPerimeters);
+    BOOST_LOG_TRIVIAL(warning) << "[NO_WIPE_TRACE] copied walls with independent fill regions"
+                               << " source=" << source.id().id << " object=" << this->id().id;
+}
+
 void  PrintObject::copy_layers_overhang_from_shared_object()
 {
     if (m_shared_object) {
@@ -3577,8 +3808,8 @@ bool Print::PreSliceForDetermineSupport(long long* time_cost_with_cache, bool us
     return false;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Print::process — Parallel slicing pipeline
+// ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
+// Print::process ??? Parallel slicing pipeline
 //
 // Layer structure:
 //   Layer 1 (serial)  : A  make_perimeters() + estimate_curled_extrusions()
@@ -3595,8 +3826,14 @@ bool Print::PreSliceForDetermineSupport(long long* time_cost_with_cache, bool us
 //
 // Correctness verification: after each barrier, key output sizes are
 // logged so they can be compared against the serial path.
-// ─────────────────────────────────────────────────────────────────────────────
+// ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
 void Print::process(long long *time_cost_with_cache, bool use_cache)
+{
+    m_no_tower_thermal_purge_volumes.clear();
+    process_impl(time_cost_with_cache, use_cache);
+}
+
+void Print::process_impl(long long *time_cost_with_cache, bool use_cache)
 {
     auto performance_scope = Diagnostics::performance("path.slice.process", *this);
 
@@ -3604,7 +3841,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         << " use_cache=" << use_cache
         << " objects=" << m_objects.size();
 
-    // ── Timing helpers (same format as process() so logs are comparable) ──
+    // ?????? Timing helpers (same format as process() so logs are comparable) ??????
 #ifndef PERF_START
 #define PERF_START(label) \
     auto _perf_t0_##label = std::chrono::high_resolution_clock::now();
@@ -3614,7 +3851,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
       BOOST_LOG_TRIVIAL(warning) << "[PERF][PARALLEL] " #label " cost " << _perf_ms << " ms"; }
 #endif
 
-    // ── Total wall-clock timer ──
+    // ?????? Total wall-clock timer ??????
     auto _par_total_t0 = std::chrono::high_resolution_clock::now();
 
     BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " start memory info " << log_memory_info();
@@ -3637,8 +3874,27 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         this->restore_filament_mapping(std::move(state));
     });
 
-    for (PrintObject *obj : m_objects)
+    auto no_tower_mode_scope = cache_no_tower_purge_mode();
+    const bool independent_no_wipe_slicing = no_wipe_tower_no_purge_mode_enabled(*this);
+    if (independent_no_wipe_slicing) {
+        // Keep valid slicing/perimeter caches, but recompute plate-dependent
+        // infill and purge assignments for independently owned regions.
+        use_cache = false;
+        this->reset_all_steps();
+        this->clear_lockedzag_skin_infill_depths();
+        BOOST_LOG_TRIVIAL(warning)
+            << "[NO_WIPE_TRACE] independent infill: perimeter caches retained"
+            << " objects=" << m_objects.size();
+    }
+
+    for (PrintObject *obj : m_objects) {
         obj->clear_shared_object();
+        if (independent_no_wipe_slicing) {
+            // Already on the slicing thread; do not invoke UI cancellation.
+            obj->invalidate_steps_without_cancel(
+                {posInfill, posIroning, posSimplifyInfill, posZaaPathPlan});
+        }
+    }
 
     // Freeze each object's layer schedule and validate an explicit ZAA offset
     // before changing cache state, sharing or generating any geometry.
@@ -3709,8 +3965,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         return true;
     };
 
-    // ── Shared-object deduplication ──
-    auto is_print_object_the_same = [this, &zaa_slicing_geometry_is_same](const PrintObject* o1, const PrintObject* o2) -> bool {
+    // ?????? Shared-object deduplication ??????
+    auto is_print_object_geometry_the_same = [this, &zaa_slicing_geometry_is_same](const PrintObject* o1, const PrintObject* o2) -> bool {
         if (!zaa_slicing_geometry_is_same(o1, o2)) return false;
         if (o1->trafo().matrix() != o2->trafo().matrix()) return false;
         const ModelObject* m1 = o1->model_object();
@@ -3734,6 +3990,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         if (m1->config.get() != m2->config.get()) return false;
         if (m1->layer_height_profile.get() != m2->layer_height_profile.get()) return false;
         return true;
+    };
+
+    auto is_print_object_the_same = [&](const PrintObject* o1, const PrintObject* o2) {
+        return !independent_no_wipe_slicing && is_print_object_geometry_the_same(o1, o2);
     };
 
     // Detach shared-object aliases first, then drop owner layer/support data
@@ -3781,9 +4041,9 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] need_slicing=" << need_slicing_objects.size()
         << " re_slicing=" << re_slicing_objects.size();
 
-    // ── Parallel eligibility check ──
+    // ?????? Parallel eligibility check ??????
     // Fallback to serial if any object lacks support or uses overhang_optimization
-    // (overhang_optimization temporarily mutates shared region config → write race).
+    // (overhang_optimization temporarily mutates shared region config ??? write race).
     // Note: thick_bridges no longer forces serial because prepare_infill() is now
     // executed before the parallel phase, ensuring fill_surfaces is fully populated.
     bool can_parallel = true;
@@ -3799,14 +4059,31 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     }
     BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] can_parallel=" << can_parallel;
 
-    // ─────────────────────────────────────────────────────────────────────────
+    // ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     // Helper lambdas for each module (used in both parallel and serial paths)
-    // ─────────────────────────────────────────────────────────────────────────
+    // ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     auto run_make_perimeters = [&]() {
         PERF_START(make_perimeters)
+        std::vector<PrintObject*> wall_sources;
         for (PrintObject *obj : m_objects) {
             if (need_slicing_objects.count(obj)) {
-                obj->make_perimeters();
+                PrintObject* wall_source = nullptr;
+                if (independent_no_wipe_slicing && !obj->is_step_done(posPerimeters)) {
+                    for (PrintObject* source : wall_sources) {
+                        if (is_print_object_geometry_the_same(obj, source)) {
+                            wall_source = source;
+                            break;
+                        }
+                    }
+                }
+                if (wall_source != nullptr)
+                    obj->copy_sliced_layers_and_perimeters(*wall_source);
+                else
+                    obj->make_perimeters();
+                // Reuse only fresh wall output, before surface classification
+                // and fill preparation have modified its internal surfaces.
+                if (independent_no_wipe_slicing && !obj->m_typed_slices)
+                    wall_sources.push_back(obj);
             } else {
                 if (obj->set_started(posSlice)) {
                     obj->publish_zaa_incompatibility_warning();
@@ -3972,10 +4249,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         PERF_END(zaa_path_plan)
     };
 
-    // ─────────────────────────────────────────────────────────────────────────
+    // ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     // Correctness verification helper
     // Logs key output sizes after each barrier so they can be diffed vs serial.
-    // ─────────────────────────────────────────────────────────────────────────
+    // ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     auto verify_layer1 = [&]() {
         size_t total_layers = 0, total_lslices = 0;
         for (PrintObject *obj : need_slicing_objects) {
@@ -3998,28 +4275,28 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 total_loverhangs += l->loverhangs.size();
         }
         BOOST_LOG_TRIVIAL(warning)
-            << "[PARALLEL][VERIFY] after Layer2(B‖C‖E): total_fills=" << total_fills
+            << "[PARALLEL][VERIFY] after Layer2(B???C???E): total_fills=" << total_fills
             << " support_layers=" << total_support_layers
             << " loverhangs=" << total_loverhangs;
     };
 
-    // ─────────────────────────────────────────────────────────────────────────
+    // ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     // MAIN PIPELINE
-    // ─────────────────────────────────────────────────────────────────────────
+    // ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     if (!use_cache) {
-        // ── Layer 1: A (serial) ──────────────────────────────────────────────
+        // ?????? Layer 1: A (serial) ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
         BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] Layer1 start: make_perimeters + estimate_curled";
         run_make_perimeters();
         run_estimate_curled();
         verify_layer1();
 
         if (can_parallel) {
-            // ── prepare_infill (serial): ensure fill_surfaces is ready before parallel phase ──
+            // ?????? prepare_infill (serial): ensure fill_surfaces is ready before parallel phase ??????
             BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] Layer1.5: prepare_infill (serial, resolves fill_surfaces dependency)";
             run_prepare_infill();
 
-            // ── Layer 2: B ‖ C ‖ E (parallel) ───────────────────────────────
-            BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] Layer2 start: infill ‖ support ‖ detect_overhangs";
+            // ?????? Layer 2: B ??? C ??? E (parallel) ?????????????????????????????????????????????????????????????????????????????????????????????
+            BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] Layer2 start: infill ??? support ??? detect_overhangs";
             auto _par_l2_t0 = std::chrono::high_resolution_clock::now();
 
             tbb::task_group g2;
@@ -4031,10 +4308,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
             double l2_ms = std::chrono::duration<double,std::milli>(
                 std::chrono::high_resolution_clock::now() - _par_l2_t0).count();
-            BOOST_LOG_TRIVIAL(warning) << "[PERF][PARALLEL] Layer2(B‖C‖E) wall cost " << l2_ms << " ms";
+            BOOST_LOG_TRIVIAL(warning) << "[PERF][PARALLEL] Layer2(B???C???E) wall cost " << l2_ms << " ms";
             verify_layer2();
 
-            // ── Layer 3 (serial): only ironing. copy/wipe_tower/simplify moved to common section. ──
+            // ?????? Layer 3 (serial): only ironing. copy/wipe_tower/simplify moved to common section. ??????
             BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] Layer3 start: ironing (serial)";
             auto _par_l3_t0 = std::chrono::high_resolution_clock::now();
 
@@ -4042,10 +4319,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
             double l3_ms = std::chrono::duration<double,std::milli>(
                 std::chrono::high_resolution_clock::now() - _par_l3_t0).count();
-            BOOST_LOG_TRIVIAL(warning) << "[PERF][PARALLEL] Layer3(D‖F‖I) wall cost " << l3_ms << " ms";
+            BOOST_LOG_TRIVIAL(warning) << "[PERF][PARALLEL] Layer3(D???F???I) wall cost " << l3_ms << " ms";
 
         } else {
-            // ── Serial fallback (identical to process()) ─────────────────────
+            // ?????? Serial fallback (identical to process()) ???????????????????????????????????????????????????????????????
             BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] using serial fallback path";
             run_infill();
             run_ironing();
@@ -4054,7 +4331,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
 
     } else {
-        // ── use_cache branch (incremental re-slice) ──────────────────────────
+        // ?????? use_cache branch (incremental re-slice) ??????????????????????????????????????????????????????????????????????????????
         // Same as old process(): no parallel, strict serial order.
         for (PrintObject *obj : m_objects) {
             if (re_slicing_objects.count(obj) == 0) {
@@ -4082,7 +4359,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
 
 
-    // ── Common: copy shared object layers + wipe_tower (shared across all branches) ──
+    // ?????? Common: copy shared object layers + wipe_tower (shared across all branches) ??????
     for (PrintObject *obj : m_objects) {
         if (need_slicing_objects.count(obj) == 0) {
             obj->copy_layers_from_shared_object();
@@ -4096,8 +4373,14 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         auto build_tool_ordering = [this]() -> const ToolOrdering* {
             m_wipe_tower_data.clear();
             m_tool_ordering.clear();
-            if (this->has_wipe_tower()) {
+            if (this->has_wipe_tower() || this->needs_timelapse_tower()) {
                 this->_make_wipe_tower();
+                // The camera-only tower does not participate in material
+                // purging. In the no-tower mode, mark the model infill paths
+                // after the camera tower has been planned so the normal G-code
+                // material-change path can consume them.
+                if (this->needs_timelapse_tower() && no_wipe_tower_no_purge_mode_enabled(*this))
+                    mark_skeleton_flush_extrusions_for_tool_ordering(*this, m_wipe_tower_data.tool_ordering);
                 return &m_wipe_tower_data.tool_ordering;
             }
             if (this->config().print_sequence != PrintSequence::ByObject
@@ -4112,8 +4395,29 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         };
 
         if (print_has_lockedzag_skin_depth_replan_region(*this)) {
+            const bool no_wipe_tower_no_purge_mode = no_wipe_tower_no_purge_mode_enabled(*this);
             const bool skeleton_packing_mode = flush_into_skeleton_packing_mode_enabled(*this);
-            if (skeleton_packing_mode) {
+            if (no_wipe_tower_no_purge_mode) {
+                // Simplifying after marking can shorten an exactly sized purge
+                // target and make G-code fall back to a redundant external purge.
+                run_simplify();
+                const ToolOrdering* planning_tool_ordering = build_tool_ordering();
+                if (planning_tool_ordering != nullptr) {
+                    const bool rebuild_required =
+                        update_lockedzag_skin_infill_depths_from_actual(*planning_tool_ordering, true);
+                    if (rebuild_required)
+                        rebuild_lockedzag_infill_after_skin_replan();
+
+                    const ToolOrdering* confirmation_tool_ordering = build_tool_ordering();
+                    if (confirmation_tool_ordering != nullptr &&
+                        update_lockedzag_skin_infill_depths_from_actual(*confirmation_tool_ordering, false)) {
+                        // Remove unused skin once, keeping the confirmed region
+                        // budgets frozen. Repacking the newly freed area could
+                        // select an unused region and recreate its skin again.
+                        rebuild_lockedzag_infill_after_skin_replan();
+                    }
+                }
+            } else if (skeleton_packing_mode) {
                 // Keep the UI density fixed. Rebuild only when a newly assigned
                 // transition adds a protective depth from the transmittance matrix.
                 for (;;) {
@@ -4143,7 +4447,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         PERF_END(wipe_tower)
     }
 
-    // ── Layer 4: G  SkirtBrim (serial, depends on F) ─────────────────────────
+    // ?????? Layer 4: G  SkirtBrim (serial, depends on F) ???????????????????????????????????????????????????????????????????????????
     if (this->set_started(psSkirtBrim)) {
         PERF_START(skirt_brim)
         this->set_status(70, L("Generating skirt & brim"));
@@ -4234,11 +4538,11 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
     }
 
-    // ── Common: path simplification, then 3D ZAA planning (after SkirtBrim) ──
+    // ?????? Common: path simplification, then 3D ZAA planning (after SkirtBrim) ??????
     run_simplify();
     run_zaa_path_planning_stage();
 
-    // ── Conflict / toolpath-outside checks (same as process()) ───────────────
+    // ?????? Conflict / toolpath-outside checks (same as process()) ?????????????????????????????????????????????
     bool has_adaptive_layer_height = false;
     for (PrintObject* obj : m_objects)
         if (!obj->model_object()->layer_height_profile.empty()) { has_adaptive_layer_height = true; break; }
@@ -4291,7 +4595,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
     }
 
-    // ── Total wall-clock ──────────────────────────────────────────────────────
+    // ?????? Total wall-clock ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
     double total_ms = std::chrono::duration<double,std::milli>(
         std::chrono::high_resolution_clock::now() - _par_total_t0).count();
     BOOST_LOG_TRIVIAL(warning) << "[PERF][PARALLEL] process total wall cost " << total_ms << " ms";
@@ -4301,22 +4605,71 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     BOOST_LOG_TRIVIAL(warning) << "[PARALLEL] Print::process exit";
 }
 //
-// use_cache path: re-slice only objects that lost cache, then same Layer3→5 flow.
+// use_cache path: re-slice only objects that lost cache, then same Layer3???5 flow.
 // The export_gcode may die for various reasons (fails to process filename_format,
 // write error into the G-code, cannot execute post-processing scripts).
+std::optional<Print::NoTowerPurgePlan> Print::revised_no_tower_idle_purge_plan(const GCode& gcode) const
+{
+    // A transition may occur several times at the same Z. Packing reserves the
+    // largest demand for that key, and normal matrix purging supplies the floor.
+    NoTowerPurgePlan measured;
+    for (const auto& [key, volume] : gcode.no_tower_idle_purge_events())
+        measured[key] = std::max(measured[key], volume);
+
+    double worst_seconds = 0.;
+    size_t corrections = 0;
+    NoTowerPurgePlan revised;
+    for (const auto& [key, volume] : measured) {
+        const float base = flush_volume_from_matrix(m_config, key.old_extruder, key.new_extruder);
+        const auto previous = m_no_tower_thermal_purge_volumes.find(key);
+        const float planned = previous == m_no_tower_thermal_purge_volumes.end() ? 0.f : previous->second;
+        const auto seconds = WipeTowerTiming::purge_timing_error(planned, volume, base,
+            m_config.filament_pre_flush_tower_time.get_at(key.new_extruder), 0.f,
+            m_config.filament_pre_flush_tower_volume.get_at(key.new_extruder));
+        if (seconds) worst_seconds = std::max(worst_seconds, *seconds);
+        // Keep verified allocations fixed while correcting other transitions.
+        const bool correct = !seconds || *seconds > WipeTowerTiming::idle_tolerance_seconds;
+        const float next = correct ? volume : planned;
+        if (next > base) revised.emplace(key, next);
+        if (correct) ++corrections;
+    }
+    for (const auto& [key, volume] : m_no_tower_thermal_purge_volumes)
+        if (measured.find(key) == measured.end()) ++corrections;
+
+    if (corrections == 0) {
+        BOOST_LOG_TRIVIAL(info) << "[IdlePurge] verified " << gcode.no_tower_idle_purge_events().size()
+            << " no-tower changes, maximum timing error " << worst_seconds << " s";
+        return {};
+    }
+    BOOST_LOG_TRIVIAL(info) << "[IdlePurge] correcting " << corrections << " no-tower transitions";
+    return revised;
+}
+
 // It is up to the caller to show an error message.
-std::string Print::export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
+std::string Print::export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb)
 {
     auto performance_scope = Diagnostics::performance("path.gcode.export", *this);
+
+    bool no_tower_timing = false;
+    if (!is_step_done(psGCodeExport) && no_wipe_tower_no_purge_mode_enabled(*this)) {
+        const auto channels = used_physical_extruders();
+        no_tower_timing = std::any_of(channels.begin(), channels.end(), [this](unsigned int channel) {
+            return channel > 0 && m_config.filament_pre_flush_tower_time.get_at(channel - 1) > 0. &&
+                m_config.filament_pre_flush_tower_volume.get_at(channel - 1) > 0.;
+        });
+    }
 
     // Mixed filaments use virtual IDs beyond the number of physical filament
     // presets, so G-code generation needs an expanded nozzle map. Keep that map
     // runtime-only: persisting it in Print's config makes the next apply() see a
     // false configuration change and invalidate the just-finished G-code.
-    FilamentMappingState filament_mapping_state = this->resolve_filament_mapping();
-    ScopeGuard restore_filament_mapping_guard([this, state = std::move(filament_mapping_state)]() mutable {
-        this->restore_filament_mapping(std::move(state));
-    });
+    auto map_for_export = [this]() {
+        return ScopeGuard([this, state = resolve_filament_mapping()]() mutable {
+            restore_filament_mapping(std::move(state));
+        });
+    };
+    auto export_mapping = std::make_optional(map_for_export());
+    auto no_tower_mode_scope = cache_no_tower_purge_mode();
 
     // output everything to a G-code file
     // The following call may die if the filename_format template substitution fails.
@@ -4332,17 +4685,266 @@ std::string Print::export_gcode(const std::string& path_template, GCodeProcessor
     } else
         message = L("Generating G-code");
     //DEFINE_PERFORMANCE_TEST("Generating G-code 80%");
-    this->set_status(80, message);
 
     // The following line may die for multiple reasons.
-    GCode gcode;
-    //BBS: compute plate offset for gcode-generator
-    const Vec3d origin = this->get_plate_origin();
-    gcode.set_gcode_offset(origin(0), origin(1));
-    gcode.do_export(this, path.c_str(), result, thumbnail_cb);
+    const Vec3d origin = get_plate_origin();
+    auto make_generator = [&origin]() {
+        auto generator = std::make_unique<GCode>();
+        generator->set_gcode_offset(origin.x(), origin.y());
+        return generator;
+    };
+    auto validate_footprint = [this]() {
+        const auto error = validate_tower_on_plate(*this, *wipe_tower_validation_footprint(*this));
+        if (!error.string.empty())
+            throw SlicingError(error.string);
+    };
+    std::unique_ptr<GCode> gcode;
+    bool exported = false;
+    if (no_tower_timing) {
+        constexpr int max_replans = 6;
+        for (int pass = 0; ; ++pass) {
+            throw_if_canceled();
+            set_status(80, Slic3r::format(_u8L("Estimating idle purge timing (%1%/%2%)"), pass + 1, max_replans + 1));
+            gcode = make_generator();
+            std::optional<NoTowerPurgePlan> revised;
+            if (m_config.pathological_segment_protection_enable.value) {
+                // The final export owns one-shot repair requests and live probe callbacks.
+                gcode->analyze_idle_purges(this, path.c_str());
+                revised = revised_no_tower_idle_purge_plan(*gcode);
+            } else {
+                exported = gcode->do_export(this, path.c_str(), result, thumbnail_cb, plate_object_bitmap_cb,
+                    [&](const std::vector<float>&) {
+                        revised = revised_no_tower_idle_purge_plan(*gcode);
+                        if (revised) return false;
+                        validate_footprint();
+                        set_status(80, message);
+                        throw_if_canceled();
+                        return true;
+                    });
+            }
+            if (!revised) break;
+            if (pass == max_replans)
+                throw SlicingError(_u8L("Unable to verify idle purge timing without a prime tower."));
+            gcode.reset();
+            // Repack with the original filament mapping. process_impl resolves its
+            // own mapping and retains valid perimeter caches.
+            export_mapping.reset();
+            m_no_tower_thermal_purge_volumes = std::move(*revised);
+            process_impl(nullptr, false);
+            export_mapping.emplace(map_for_export());
+        }
+    }
+    if (has_wipe_tower() && m_regenerate_idle_purge_tower && !is_step_done(psGCodeExport)) {
+        bool enabled = false;
+        for (size_t tool = 0; tool < m_config.filament_diameter.size(); ++tool)
+            enabled = enabled || (m_config.filament_pre_flush_tower_time.get_at(tool) > 0. &&
+                                  m_config.filament_pre_flush_tower_volume.get_at(tool) > 0.);
+        if (enabled) {
+            // A G-code-only edit (for example speed or periodic flush settings)
+            // can invalidate previous timing decisions without rebuilding the tower.
+            auto refresh_first_layer = [this]() {
+                // Rebuild from model/brim geometry, excluding the previous skirt:
+                // otherwise each timing pass would move the skirt outward again.
+                m_first_layer_convex_hull.points.clear();
+                m_skirt_convex_hull.clear();
+                for (const Polygon& polygon : first_layer_islands())
+                    append(m_first_layer_convex_hull.points, polygon.points);
+                for (const auto& brim : m_brimMap)
+                    brim.second.collect_points(m_first_layer_convex_hull.points);
+                for (const auto& brim : m_supportBrimMap)
+                    brim.second.collect_points(m_first_layer_convex_hull.points);
+                if (has_skirt())
+                    _make_skirt();
+                finalize_first_layer_convex_hull();
+            };
+            m_regenerate_idle_purge_tower({});
+            refresh_first_layer();
 
-    m_print_statistics.total_layer_count = gcode.layer_count();
-    m_print_uuid = gcode.get_gcode_uuid();
+            constexpr int max_passes = 6;
+            auto plan_matches = [this](const std::vector<float>& plan, const std::vector<float>& measured) {
+                return WipeTowerTiming::same_tower_plan(plan, measured, m_normal_tower_purge_volumes);
+            };
+            auto check_tower_conflicts = [this]() {
+                if (!m_no_check && !m_config.machine_is_belt.value)
+                    m_conflict_result = ConflictChecker::find_inter_of_lines_in_diff_objs(
+                        m_objects, std::optional<const FakeWipeTower*>{&m_fake_wipe_tower});
+            };
+            auto needs_purge = [this](const auto& change) {
+                const int tool = change.new_tool;
+                return tool >= 0 && change.initial_tool != tool && m_config.filament_pre_flush_tower_time.get_at(tool) > 0. &&
+                    m_config.filament_pre_flush_tower_volume.get_at(tool) > 0. && m_config.filament_minimal_purge_on_wipe_tower.get_at(tool) > 0.;
+            };
+            const bool baseline_needs_purge = std::any_of(m_wipe_tower_data.tool_changes.begin(), m_wipe_tower_data.tool_changes.end(),
+                [&](const auto& layer) { return std::any_of(layer.begin(), layer.end(), needs_purge); });
+
+            auto measure = [&](const std::vector<float>& plan, WipeTowerTiming& trace) {
+                gcode = make_generator();
+                auto matches = [&](const std::vector<float>& measured) {
+                    const auto timing_error = trace.tower_timing_error(plan, measured, m_normal_tower_purge_volumes);
+                    const bool matched = trace.accepted_schedule() && timing_error && *timing_error <= WipeTowerTiming::idle_tolerance_seconds;
+                    if (matched)
+                        BOOST_LOG_TRIVIAL(info) << "[IdlePurge] verified " << measured.size()
+                            << " changes, maximum tower timing error " << *timing_error << " s";
+                    return matched;
+                };
+                // Only the published export may consume a repair request or publish a live probe.
+                if (m_config.pathological_segment_protection_enable.value || (plan.empty() && baseline_needs_purge)) {
+                    gcode->analyze_idle_purges(this, (path + ".idle-purge-analysis").c_str(), &trace);
+                    if (!matches(gcode->idle_purge_events())) return false;
+                    validate_footprint();
+                    return true;
+                }
+                bool matched = false;
+                exported = gcode->do_export(this, path.c_str(), result, thumbnail_cb, plate_object_bitmap_cb,
+                    [&](const std::vector<float>& measured) {
+                        if (!matches(measured)) return false;
+                        validate_footprint();
+                        check_tower_conflicts();
+                        set_status(80, message);
+                        throw_if_canceled();
+                        matched = true;
+                        return true;
+                    }, &trace);
+                return matched;
+            };
+            const bool periodic = m_config.time_flush_interval.value > 0. && !m_config.time_flush_gcode.value.empty();
+            std::optional<WipeTowerTiming> previous;
+            auto verify = [&](const std::vector<float>& plan, WipeTowerTiming& timed) {
+                if (!previous) return measure(plan, timed);
+                timed.prefer_periodic_sites(&*previous);
+                const bool matches = measure(plan, timed);
+                timed.prefer_periodic_sites(nullptr);
+                // An estimate can miss a future safe node. Discard that pass, and
+                // use the first eligible node on a fresh measurement. A streamed
+                // final export also needs the ordinary schedule if buffering failed.
+                if (timed.accepted_schedule() && !(matches && !exported && timed.max_deferred_lateness() >= 0.)) {
+                    if (exported && timed.max_deferred_lateness() >= 0.)
+                        BOOST_LOG_TRIVIAL(info) << "[IdlePurge] maximum lateness of deferred periodic flush: "
+                                                << timed.max_deferred_lateness() << " s";
+                    return matches;
+                }
+                timed = WipeTowerTiming{};
+                return measure(plan, timed);
+            };
+            auto status = [&](int pass) {
+                throw_if_canceled();
+                set_status(80, Slic3r::format(_u8L("Estimating idle purge timing (%1%/%2%)"), pass, max_passes));
+            };
+
+            std::vector<float> plan;
+            bool verified = false;
+            std::optional<std::vector<float>> fallback;
+            status(1);
+            std::optional<WipeTowerTiming::Layout> initial_layout = WipeTowerTiming::layout(*this);
+            if (auto plateau = WipeTowerTiming::saturated_plan(*this, *initial_layout)) {
+                try {
+                    m_regenerate_idle_purge_tower(*plateau);
+                    refresh_first_layer();
+                    validate_footprint();
+                    initial_layout = WipeTowerTiming::layout(*this);
+                    fallback = plan;
+                    plan = std::move(*plateau);
+                } catch (const SlicingError& e) {
+                    BOOST_LOG_TRIVIAL(debug) << "[IdlePurge] rejected initial tower: " << e.what();
+                    m_regenerate_idle_purge_tower(plan);
+                    refresh_first_layer();
+                }
+            }
+            // Collect the baseline with the timed tower's real extrusion mode and
+            // minimum volumes. In particular this includes its fine rows and walls.
+            if (periodic && plan.empty() && baseline_needs_purge) {
+                for (const auto& change : *initial_layout) {
+                    const int tool = change.new_tool;
+                    if (tool < 0 || change.id != plan.size()) { plan.clear(); break; }
+                    const bool active = tool != change.old_tool && m_config.filament_pre_flush_tower_time.get_at(tool) > 0. &&
+                        m_config.filament_pre_flush_tower_volume.get_at(tool) > 0.;
+                    plan.push_back(active ? std::max(0.f, float(m_config.filament_minimal_purge_on_wipe_tower.get_at(tool))) : 0.f);
+                }
+                if (!plan.empty()) {
+                    try {
+                        m_regenerate_idle_purge_tower(plan);
+                        refresh_first_layer();
+                        initial_layout = WipeTowerTiming::layout(*this);
+                    } catch (const SlicingError&) {
+                        plan.clear();
+                        m_regenerate_idle_purge_tower(plan);
+                        refresh_first_layer();
+                    }
+                }
+            }
+
+            // Each exact pass supplies the baseline for the next correction.
+            // Never restart from an older measurement after a projection misses.
+            for (int pass = 1; !verified && pass <= max_passes; ++pass) {
+                if (pass > 1) status(pass);
+                WipeTowerTiming trace;
+                try {
+                    verified = verify(plan, trace);
+                } catch (const SlicingError&) {
+                    if (!fallback) throw;
+                    plan = std::move(*fallback);
+                    m_regenerate_idle_purge_tower(plan);
+                    refresh_first_layer();
+                    trace = {};
+                    initial_layout.reset();
+                    verified = verify(plan, trace);
+                }
+                fallback.reset();
+                if (verified) break;
+
+                plan = gcode->idle_purge_events();
+                gcode.reset();
+                auto baseline = initial_layout ? std::move(*initial_layout) : WipeTowerTiming::layout(*this);
+                initial_layout.reset();
+                m_regenerate_idle_purge_tower(plan);
+
+                if (periodic) previous = std::move(trace);
+                const auto& timing = periodic ? *previous : trace;
+                if (pass < max_passes && !baseline.empty()) {
+                    auto proposed = plan;
+                    try {
+                        for (int step = 0; step < max_passes; ++step) {
+                            throw_if_canceled();
+                            auto next = timing.predict(baseline, WipeTowerTiming::layout(*this), *this);
+                            if (!next) break;
+                            if (plan_matches(proposed, *next)) {
+                                if (proposed != plan) {
+                                    fallback = std::move(plan);
+                                    plan = std::move(proposed);
+                                }
+                                break;
+                            }
+                            if (step + 1 == max_passes) break;
+                            proposed = std::move(*next);
+                            m_regenerate_idle_purge_tower(proposed);
+                            BOOST_LOG_TRIVIAL(info) << "[IdlePurge] recomputed tower from cached model timings";
+                        }
+                    } catch (const SlicingError& e) {
+                        BOOST_LOG_TRIVIAL(debug) << "[IdlePurge] rejected projected tower: " << e.what();
+                    }
+                    if (!fallback && proposed != plan)
+                        m_regenerate_idle_purge_tower(plan);
+                }
+                refresh_first_layer();
+            }
+            if (!verified) {
+                WipeTowerTiming final_trace;
+                if (!verify(plan, final_trace))
+                    throw SlicingError(_u8L("Unable to verify idle purge timing for the prime tower."));
+            }
+            if (!exported)
+                check_tower_conflicts();
+        }
+    }
+    if (!exported) {
+        validate_footprint();
+        set_status(80, message);
+        gcode = make_generator();
+        gcode->do_export(this, path.c_str(), result, thumbnail_cb, plate_object_bitmap_cb);
+    }
+
+    m_print_statistics.total_layer_count = gcode->layer_count();
+    m_print_uuid = gcode->get_gcode_uuid();
 
 #if AUTOMATION_TOOL
     if (AutomationMgr::enabled()) {
@@ -4350,7 +4952,7 @@ std::string Print::export_gcode(const std::string& path_template, GCodeProcessor
         const auto primary_pathological_probe_ticket = result->pathological_probe_ticket;
         const auto primary_gcode_filename = result->filename;
 
-        // 导出confi配置到指定目录
+        // ??????confi?????????????????????
         std::string full_config;
         GCode::append_full_config(*this, full_config);
         std::string fileDir = Slic3r::data_dir() + "/automation/config/";
@@ -4364,7 +4966,7 @@ std::string Print::export_gcode(const std::string& path_template, GCodeProcessor
         logFile << full_config << std::endl;
         logFile.close();
 
-        // 导出gcode到指定目录
+        // ??????gcode???????????????
         std::string automation_path = Slic3r::data_dir() + "/automation/gcode";
 
         if (!fs::exists(automation_path)) {
@@ -4373,7 +4975,7 @@ std::string Print::export_gcode(const std::string& path_template, GCodeProcessor
         std::string filename      = AutomationMgr::getFileName();
         std::string gcodeFilename = AutomationMgr::generateUniqueFilename(automation_path, filename, ".gcode");
         std::string gcodePath     = automation_path + "/" + gcodeFilename;
-        gcode.do_export(this, gcodePath.c_str(), result, thumbnail_cb);
+        gcode->do_export(this, gcodePath.c_str(), result, thumbnail_cb, plate_object_bitmap_cb);
         // The GUI decision applies to the primary export path, not the automation copy.
         result->pathological_probe_result = primary_pathological_probe_result;
         result->pathological_probe_ticket = primary_pathological_probe_ticket;
@@ -5058,7 +5660,8 @@ Polygons Print::first_layer_islands() const
 std::vector<Point> Print::first_layer_wipe_tower_corners(bool check_wipe_tower_existance) const
 {
     std::vector<Point> corners;
-    if (check_wipe_tower_existance && (!has_wipe_tower() || m_wipe_tower_data.tool_changes.empty()))
+    if (check_wipe_tower_existance &&
+        ((!has_wipe_tower() && !needs_timelapse_tower()) || m_wipe_tower_data.tool_changes.empty()))
         return corners;
     {
         double width = m_config.prime_tower_width + 2*m_wipe_tower_data.brim_width;
@@ -5135,40 +5738,160 @@ bool Print::has_wipe_tower() const
     return false;
 }
 
-const WipeTowerData &Print::wipe_tower_data(size_t filaments_cnt) const
+Polygon WipeTowerPreview::footprint(double rotation_degrees, const Vec2d& position) const
 {
-    // If the wipe tower wasn't created yet, make sure the depth and brim_width members are set to default.
-    if (!is_step_done(psWipeTower) && filaments_cnt != 0) {
-        double width        = m_config.prime_tower_width;
-        double layer_height = 0.2; // hard code layer height
-        if (m_config.purge_in_prime_tower) {
-            // Calculating depth should take into account currently set wiping volumes.
-            // For a long time, the initial preview would just use 900/width per toolchange (15mm on a 60mm wide tower)
-            // and it worked well enough. Let's try to do slightly better by accounting for the purging volumes.
-            std::vector<std::vector<float>> wipe_volumes = WipeTower2::extract_wipe_volumes(m_config);
-            std::vector<float>              max_wipe_volumes;
-            for (const std::vector<float> &v : wipe_volumes)
-                max_wipe_volumes.emplace_back(*std::max_element(v.begin(), v.end()));
-            float maximum = std::accumulate(max_wipe_volumes.begin(), max_wipe_volumes.end(), 0.f);
-            maximum       = maximum * filaments_cnt / max_wipe_volumes.size();
-            
-            // Orca: it's overshooting a bit, so let's reduce it a bit
-            maximum *= 0.6; 
-            const_cast<Print *>(this)->m_wipe_tower_data.depth = maximum / (layer_height * width);
-        } else {
-            double wipe_volume = m_config.prime_volume;
-            for (int n = 0; n < m_config.filament_minimal_purge_on_wipe_tower.size();n++){
-                wipe_volume = std::max<float>(wipe_volume, m_config.filament_minimal_purge_on_wipe_tower.get_at(n));
+    if (size.x() <= EPSILON || size.y() <= EPSILON)
+        return {};
+    Vec2d low = offset - Vec2d::Constant(brim_width);
+    Vec2d high = offset + size.head<2>() + Vec2d::Constant(brim_width);
+    if (!tower_mesh.empty()) {
+        BoundingBoxf3 bounds = tower_mesh.bounding_box();
+        if (!brim_mesh.empty())
+            bounds.merge(brim_mesh.bounding_box());
+        low = bounds.min.head<2>();
+        high = bounds.max.head<2>();
+    }
+    Polygon polygon({scaled(low), scaled(Vec2d(high.x(), low.y())),
+                     scaled(high), scaled(Vec2d(low.x(), high.y()))});
+    polygon.rotate(Geometry::deg2rad(rotation_degrees));
+    polygon.translate(scaled(position));
+    return polygon;
+}
+
+static bool empty_tower_preview(const PrintConfig& config, size_t filaments_cnt, double layer_height, double height)
+{
+    const bool timelapse = config.timelapse_type.value == TimelapseType::tlSmooth;
+    return filaments_cnt == 0 || (filaments_cnt == 1 && !timelapse) ||
+        !std::isfinite(layer_height) || layer_height <= EPSILON ||
+        !std::isfinite(height) || height <= EPSILON || config.nozzle_diameter.values.empty() ||
+        !std::isfinite(config.prime_tower_width.value) || config.prime_tower_width.value <= EPSILON ||
+        config.filament_diameter.values.empty();
+}
+
+bool WipeTowerPreviewInput::empty() const
+{
+    return empty_tower_preview(config, filaments_count, layer_height, height);
+}
+
+WipeTowerPreview WipeTowerPreviewInput::estimate() const
+{
+    return Print::estimate_wipe_tower_preview(config, filaments_count, layer_height, height, physical_filament_ids);
+}
+
+WipeTowerPreview Print::estimate_wipe_tower_preview(const PrintConfig& config, size_t filaments_cnt,
+                                                   double layer_height, double height,
+                                                   const std::vector<unsigned int>& physical_filament_ids)
+{
+    WipeTowerPreview preview;
+    if (empty_tower_preview(config, filaments_cnt, layer_height, height))
+        return preview;
+
+    // Physical IDs are 1-based, as in the plater. Fall back to a representative
+    // set for new plates whose objects have not been assigned yet.
+    std::vector<unsigned int> tools;
+    for (unsigned int id : physical_filament_ids)
+        if (id > 0 && id <= config.filament_diameter.size())
+            tools.push_back(id - 1);
+    if (tools.empty())
+        for (size_t i = 0; i < filaments_cnt; ++i)
+            tools.push_back(unsigned(i));
+    sort_remove_duplicates(tools);
+    const size_t tool_count = std::max(config.filament_diameter.size(), size_t(tools.back()) + 1);
+
+    // Keep directional purge volumes: using the largest matrix entry for
+    // every change greatly overestimates towers with several colors.
+    std::vector<std::vector<float>> matrix(tool_count, std::vector<float>(tool_count, 0.f));
+    for (unsigned int from : tools)
+        for (unsigned int to : tools) {
+            double volume = std::max({0., config.prime_volume.value,
+                                      config.filament_minimal_purge_on_wipe_tower.get_at(to)});
+            if (config.purge_in_prime_tower.value && from != to) {
+                const size_t count = config.filament_diameter.size();
+                for (size_t nozzle = 0; nozzle < config.nozzle_diameter.size(); ++nozzle) {
+                    const auto flush = get_flush_volumes_matrix(config.flush_volumes_matrix.values, nozzle,
+                                                                 config.nozzle_diameter.size(), count);
+                    if (size_t(from) * count + to < flush.size())
+                        volume = std::max(volume, flush[size_t(from) * count + to] * config.flush_multiplier.value);
+                }
             }
-            if (filaments_cnt == 1 && enable_timelapse_print()) {
-                const_cast<Print *>(this)->m_wipe_tower_data.depth = wipe_volume / (layer_height * width);
+            if (!std::isfinite(volume))
+                return preview;
+            matrix[from][to] = float(volume);
+        }
+    try {
+        PrintRegionConfig region;
+        WipeTowerCreality tower(config, region, 0, Vec3d::Zero(), matrix, tools.front());
+        for (size_t i = 0; i < tool_count; ++i)
+            tower.set_extruder(i, config);
+        tower.set_filament_categories(config.filament_adhesiveness_category.values);
+        const double first_height = std::min(height, config.initial_layer_print_height.value > EPSILON ?
+                                            config.initial_layer_print_height.value : layer_height);
+        std::vector<double> zs{first_height};
+        std::vector<std::vector<unsigned int>> orders;
+        if (config.purge_in_prime_tower.value && tools.size() > 1) {
+            // Planning only tool IDs is cheap. Bound the stack for pathological
+            // height edits, while retaining the full height for reinforcement.
+            const size_t layers = size_t(std::clamp(std::ceil((height - first_height) / layer_height - EPSILON), 0., 2047.));
+            for (size_t i = 1; i <= layers; ++i)
+                zs.push_back(i == layers ? height : first_height + i * layer_height);
+            orders = ToolOrdering::preview_extruder_order(config, tools, zs.size());
+        } else if (height > first_height + EPSILON) {
+            zs.push_back(height);
+        }
+        unsigned int current_tool = orders.empty() ? tools.front() : orders.front().front();
+        for (size_t layer = 0; layer < zs.size(); ++layer) {
+            const float h = float(layer == 0 ? first_height : layer_height);
+            if (tools.size() == 1) {
+                tower.plan_timelapse_layer(float(zs[layer]), h, tools.front());
+            } else if (!orders.empty()) {
+                tower.plan_toolchange(float(zs[layer]), h, current_tool, current_tool);
+                for (unsigned int tool : orders[layer]) {
+                    if (tool != current_tool)
+                        tower.plan_toolchange(float(zs[layer]), h, current_tool, tool, matrix[current_tool][tool]);
+                    current_tool = tool;
+                }
             } else {
-                const_cast<Print *>(this)->m_wipe_tower_data.depth = wipe_volume * (filaments_cnt - 1) / (layer_height * width);
+                const unsigned int start_tool = layer == 0 ? tools.front() : tools.back();
+                tower.plan_toolchange(float(zs[layer]), h, start_tool, start_tool);
+                for (size_t i = 1; i < tools.size(); ++i) {
+                    const unsigned int from = layer == 0 ? tools[i - 1] : tools[tools.size() - i];
+                    const unsigned int to = layer == 0 ? tools[i] : tools[tools.size() - i - 1];
+                    tower.plan_toolchange(float(zs[layer]), h, from, to, matrix[from][to]);
+                }
             }
         }
-        const_cast<Print *>(this)->m_wipe_tower_data.brim_width = m_config.prime_tower_brim_width;
+        tower.prepare_layout();
+        const auto walls = tower.preview_outer_wall();
+        preview.tower_mesh = wipe_tower_mesh_from_outer_wall(walls, float(height), true);
+        preview.brim_mesh = wipe_tower_brim_mesh_from_outer_wall(walls, 0.08f);
+        if (preview.tower_mesh.empty())
+            return {};
+        const BoundingBoxf3 bounds = preview.tower_mesh.bounding_box();
+        preview.offset = bounds.min.head<2>();
+        preview.size = bounds.size();
+        preview.brim_width = tower.get_brim_width();
+        return preview;
+    } catch (const std::exception& error) {
+        // Invalid edits are diagnosed by normal slicing validation, never by a
+        // scene refresh. Do not display a misleading box for an invalid layout.
+        BOOST_LOG_TRIVIAL(debug) << "Wipe tower preview: " << error.what();
+        return {};
     }
+}
 
+const WipeTowerData &Print::wipe_tower_data(size_t filaments_cnt) const
+{
+    if (!is_step_done(psWipeTower) && filaments_cnt != 0) {
+        double height = 0., layer_height = std::numeric_limits<double>::max();
+        for (const PrintObject* object : m_objects) {
+            height = std::max(height, unscaled<double>(object->max_z()));
+            if (object->config().layer_height.value > EPSILON)
+                layer_height = std::min(layer_height, object->config().layer_height.value);
+        }
+        const auto preview = estimate_wipe_tower_preview(m_config, filaments_cnt, layer_height, height);
+        const_cast<Print *>(this)->m_wipe_tower_data.depth = preview.size.y();
+        const_cast<Print *>(this)->m_wipe_tower_data.brim_width = preview.brim_width;
+    }
     return m_wipe_tower_data;
 }
 
@@ -5211,6 +5934,21 @@ void WipeTowerData::construct_mesh(
 bool Print::enable_timelapse_print() const
 {
     return m_config.timelapse_type.value == TimelapseType::tlSmooth;
+}
+
+bool Print::needs_timelapse_tower() const
+{
+    // Smooth timelapse needs a camera tower even when material changes use
+    // the no-tower flush-into-infill/objects/support path.
+    if (!enable_timelapse_print() ||
+        m_config.enable_prime_tower.value ||
+        m_config.flush_into_solid_skeleton.value ||
+        m_config.print_sequence.value != PrintSequence::ByLayer ||
+        m_config.spiral_mode.value ||
+        !m_machine_vender->is_firmwaresoft_mm_printer() ||
+        has_prime_volume_solid_skeleton())
+        return false;
+    return true;
 }
 
 std::set<unsigned int> Print::used_physical_extruders() const
@@ -5259,7 +5997,11 @@ bool Print::has_prime_volume_solid_skeleton() const
 
 void Print::_make_wipe_tower()
 {
+    m_regenerate_idle_purge_tower = {};
+    m_normal_tower_purge_volumes.clear();
     m_wipe_tower_data.clear();
+    m_wipe_tower_data.wipe_tower_mesh_data.reset();
+    const bool timelapse_tower_only = needs_timelapse_tower();
 
     // Get wiping matrix to get number of extruders and convert vector<double> to vector<float>:
     std::vector<float> flush_matrix(cast<float>(m_config.flush_volumes_matrix.values));
@@ -5331,7 +6073,7 @@ void Print::_make_wipe_tower()
     }
     this->throw_if_canceled();
 
-    if (!bUseWipeTower2) {
+    if (!bUseWipeTower2 && !timelapse_tower_only) {
         // in BBL machine, wipe tower is only use to prime extruder. So just use a global wipe volume.
         WipeTower wipe_tower(m_config, m_plate_index, m_origin, m_config.prime_volume, m_wipe_tower_data.tool_ordering.first_extruder(),
                              m_wipe_tower_data.tool_ordering.empty() ? 0.f : m_wipe_tower_data.tool_ordering.back().print_z);
@@ -5407,7 +6149,7 @@ void Print::_make_wipe_tower()
 
                 // if enable timelapse, slice all layer
                 if (enable_timelapse_print()) {
-                    if (layer_tools.wipe_tower_partitions == 0)
+                    if (layer_tools.wipe_tower_partitions == 0 && !layer_tools.extra_interlayer_wipe)
                         wipe_tower.set_last_layer_extruder_fill(false);
                     continue;
                 }
@@ -5449,8 +6191,8 @@ void Print::_make_wipe_tower()
                                                   wipe_tower.get_layer_height(), m_wipe_tower_data.depth, m_wipe_tower_data.brim_width,
                                                   {scale_(origin.x()), scale_(origin.y())});
     }
-    else if (m_machine_vender->is_firmwaresoft_mm_printer()) {
-        if (m_config.single_extruder_multi_material_priming && bUseWipeTower2) {
+    else if (timelapse_tower_only || m_machine_vender->is_firmwaresoft_mm_printer()) {
+        if (!timelapse_tower_only && m_config.single_extruder_multi_material_priming && bUseWipeTower2) {
             WipeTower2 priming_wipe_tower(m_config, m_default_region_config, m_plate_index, m_origin, wipe_volumes,
                                           m_wipe_tower_data.tool_ordering.first_extruder());
             for (size_t i = 0; i < number_of_extruders; ++i)
@@ -5474,7 +6216,9 @@ void Print::_make_wipe_tower()
             // Lets go through the wipe tower layers and determine pairs of extruder changes for each
             // to pass to wipe_tower (so that it can use it for planning the layout of the tower)
             {
-                unsigned int current_extruder_id = m_wipe_tower_data.tool_ordering.all_extruders().back();
+                unsigned int current_extruder_id = timelapse_tower_only ?
+                    m_wipe_tower_data.tool_ordering.first_extruder() :
+                    m_wipe_tower_data.tool_ordering.all_extruders().back();
                 const bool use_filament_change_topology = m_config.support_filament_nozzle_mapping.value &&
                                                           m_config.nozzle_diameter.size() > 1;
                 PhysicalNozzleStateRecorder nozzle_state_recorder(m_config.nozzle_diameter.size());
@@ -5525,6 +6269,34 @@ void Print::_make_wipe_tower()
                     if (!layer_tools.has_wipe_tower)
                         continue;
 
+                    if (timelapse_tower_only) {
+                        // The camera tower is printed with the active filament.
+                        // Material purge remains on model paths when an
+                        // explicit flush-into-infill/object/support option is
+                        // enabled; the tower itself stays purge-free.
+                        const float wipe_tower_extrusion_height = float(std::max(
+                            layer_tools.wipe_tower_layer_height, layer_tools.layer_height));
+                        const bool flush_into_model = !no_wipe_tower_no_purge_mode_enabled(*this);
+                        for (const unsigned int extruder_id : layer_tools.extruders) {
+                            if (extruder_id == current_extruder_id)
+                                continue;
+                            if (current_extruder_id < wipe_volumes_creatily.size() &&
+                                extruder_id < wipe_volumes_creatily[current_extruder_id].size()) {
+                                const float purge_volume = wipe_volumes_creatily[current_extruder_id][extruder_id] *
+                                    m_config.flush_multiplier;
+                                if (flush_into_model && purge_volume > EPSILON)
+                                    layer_tools.wiping_extrusions().mark_wiping_extrusions(
+                                        *this, current_extruder_id, extruder_id, purge_volume, 0.f,
+                                        false, false, false, false, false);
+                            }
+                            current_extruder_id = extruder_id;
+                        }
+                        layer_tools.wiping_extrusions().ensure_perimeters_infills_order(*this);
+                        wipe_tower.plan_timelapse_layer((float) layer_tools.print_z, wipe_tower_extrusion_height,
+                            current_extruder_id);
+                        continue;
+                    }
+
                     // Only the purge left after the mandatory wipe-tower
                     // minimum can be assigned to object skeletons. Use the
                     // largest available amount for this layer before marking
@@ -5552,12 +6324,11 @@ void Print::_make_wipe_tower()
 
                     bool first_layer = &layer_tools == &m_wipe_tower_data.tool_ordering.front();
                     const bool round_wipe_wall = layer_round_wipe_wall_enabled(layer_tools.print_z);
-                    // Different objects may contribute interleaved print Z values. Preserve a larger sparse-tower
-                    // height, but never calculate extrusion from a gap smaller than the current printable layer.
                     const float wipe_tower_extrusion_height = float(std::max(
                         layer_tools.wipe_tower_layer_height, layer_tools.layer_height));
                     wipe_tower.plan_toolchange((float) layer_tools.print_z, wipe_tower_extrusion_height,
-                                               current_extruder_id, current_extruder_id, 0.f, 0.f, false, round_wipe_wall);
+                                                current_extruder_id, current_extruder_id, 0.f, 0.f, false, round_wipe_wall,
+                                                layer_tools.extra_interlayer_wipe);
                     for (size_t extruder_idx = 0; extruder_idx < layer_tools.extruders.size(); ++extruder_idx) {
                         const auto extruder_id = layer_tools.extruders[extruder_idx];
                         if ((first_layer && extruder_id == m_wipe_tower_data.tool_ordering.all_extruders().back()) ||
@@ -5645,11 +6416,12 @@ void Print::_make_wipe_tower()
                     layer_tools.wiping_extrusions().ensure_perimeters_infills_order(*this);
                     // if enable timelapse, slice all layer
                     if (enable_timelapse_print()) {
-                        if (layer_tools.wipe_tower_partitions == 0)
+                        if (layer_tools.wipe_tower_partitions == 0 && !layer_tools.extra_interlayer_wipe)
                             wipe_tower.set_last_layer_extruder_fill(false);
                         continue;
                     }
-                    if (&layer_tools == &m_wipe_tower_data.tool_ordering.back() || (&layer_tools + 1)->wipe_tower_partitions == 0)
+                    if (&layer_tools == &m_wipe_tower_data.tool_ordering.back() ||
+                        ((&layer_tools + 1)->wipe_tower_partitions == 0 && !(&layer_tools + 1)->extra_interlayer_wipe))
                         break;
                 }
             }
@@ -5660,59 +6432,70 @@ void Print::_make_wipe_tower()
             }
             wipe_tower.set_filament_categories(categories);
 
-            // Generate the wipe tower layers.
-            m_wipe_tower_data.tool_changes.reserve(m_wipe_tower_data.tool_ordering.layer_tools().size());
-            wipe_tower.generate(m_wipe_tower_data.tool_changes);
-            m_wipe_tower_data.depth             = wipe_tower.get_depth();
-            m_wipe_tower_data.z_and_depth_pairs = wipe_tower.get_z_and_depth_pairs();
-            m_wipe_tower_data.brim_width        = wipe_tower.get_brim_width();
-            m_wipe_tower_data.height            = wipe_tower.get_wipe_tower_height();
-            m_wipe_tower_data.bbx               = wipe_tower.get_bbx();
-            m_wipe_tower_data.stable_cone       = wipe_tower.get_wipe_tower_stable_cone();
+            // Capture before generate() mutates layout, iterators and counters.
+            const auto idle_purge_plan = std::make_shared<WipeTowerCreality>(wipe_tower);
+            auto regenerate = [this, idle_purge_plan, timelapse_tower_only](const std::vector<float>& timed_volumes) {
+                WipeTowerCreality wipe_tower(*idle_purge_plan);
+                wipe_tower.plan_idle_purges(timed_volumes, timed_volumes.empty() ? &m_normal_tower_purge_volumes : nullptr);
+                m_wipe_tower_data.tool_changes.clear();
+                // Generate the wipe tower layers.
+                m_wipe_tower_data.tool_changes.reserve(m_wipe_tower_data.tool_ordering.layer_tools().size());
+                wipe_tower.generate(m_wipe_tower_data.tool_changes);
+                m_wipe_tower_data.depth             = wipe_tower.get_depth();
+                m_wipe_tower_data.z_and_depth_pairs = wipe_tower.get_z_and_depth_pairs();
+                m_wipe_tower_data.brim_width        = wipe_tower.get_brim_width();
+                m_wipe_tower_data.height            = wipe_tower.get_wipe_tower_height();
+                m_wipe_tower_data.bbx               = wipe_tower.get_bbx();
+                m_wipe_tower_data.stable_cone       = wipe_tower.get_wipe_tower_stable_cone();
 
-            // Unload the current filament over the purge tower.
-            coordf_t layer_height = m_objects.front()->config().layer_height.value;
-            if (m_wipe_tower_data.tool_ordering.back().wipe_tower_partitions > 0) {
-                // The wipe tower goes up to the last layer of the print.
-                if (wipe_tower.layer_finished()) {
-                    // The wipe tower is printed to the top of the print and it has no space left for the final extruder purge.
-                    // Lift Z to the next layer.
-                    wipe_tower.set_layer(float(m_wipe_tower_data.tool_ordering.back().print_z + layer_height), float(layer_height), 0,
-                                            false, true);
+                // Unload the current filament over the purge tower.
+                coordf_t layer_height = m_objects.front()->config().layer_height.value;
+                if (m_wipe_tower_data.tool_ordering.back().wipe_tower_partitions > 0) {
+                    // The wipe tower goes up to the last layer of the print.
+                    if (wipe_tower.layer_finished()) {
+                        // The wipe tower is printed to the top of the print and it has no space left for the final extruder purge.
+                        // Lift Z to the next layer.
+                        wipe_tower.set_layer(float(m_wipe_tower_data.tool_ordering.back().print_z + layer_height), float(layer_height), 0,
+                                                false, true);
+                    } else {
+                        // There is yet enough space at this layer of the wipe tower for the final purge.
+                    }
                 } else {
-                    // There is yet enough space at this layer of the wipe tower for the final purge.
+                    // The wipe tower does not reach the last print layer, perform the pruge at the last print layer.
+                    assert(m_wipe_tower_data.tool_ordering.back().wipe_tower_partitions == 0);
+                    wipe_tower.set_layer(float(m_wipe_tower_data.tool_ordering.back().print_z), float(layer_height), 0, false, true);
                 }
-            } else {
-                // The wipe tower does not reach the last print layer, perform the pruge at the last print layer.
-                assert(m_wipe_tower_data.tool_ordering.back().wipe_tower_partitions == 0);
-                wipe_tower.set_layer(float(m_wipe_tower_data.tool_ordering.back().print_z), float(layer_height), 0, false, true);
-            }
-            m_wipe_tower_data.final_purge = Slic3r::make_unique<WipeTower::ToolChangeResult>(
-                wipe_tower.tool_change((unsigned int) (-1)));
+                m_wipe_tower_data.final_purge = timelapse_tower_only ?
+                    Slic3r::make_unique<WipeTower::ToolChangeResult>() :
+                    Slic3r::make_unique<WipeTower::ToolChangeResult>(wipe_tower.tool_change((unsigned int) (-1)));
 
-            m_wipe_tower_data.used_filament         = wipe_tower.get_used_filament();
-            m_wipe_tower_data.number_of_toolchanges = wipe_tower.get_number_of_toolchanges();
-            m_wipe_tower_data.construct_mesh(wipe_tower.width(), wipe_tower.get_depth(), wipe_tower.get_wipe_tower_height(),
-                                                wipe_tower.get_brim_width(),
-                                                config().prime_tower_enhance_type == PrimeTowerEnhanceType::pteCone,
-                                                m_wipe_tower_data.stable_cone, &wipe_tower.get_outer_wall());
-            const Vec3d origin = Vec3d::Zero();
-            if (config().prime_tower_enhance_type == PrimeTowerEnhanceType::pteCornerRib && m_wipe_tower_data.bbx.defined) {
-                const Vec2d collision_size = m_wipe_tower_data.bbx.size();
-                const Vec2f collision_pos = wipe_tower.position() +
-                    (Eigen::Rotation2Dd(Geometry::deg2rad(config().wipe_tower_rotation_angle.value)) * m_wipe_tower_data.bbx.min).cast<float>();
-                m_fake_wipe_tower.set_fake_extrusion_data(
-                    collision_pos, float(collision_size.x()),
-                    wipe_tower.get_wipe_tower_height(), config().initial_layer_print_height, float(collision_size.y()), {}, 0.f,
-                    config().wipe_tower_rotation_angle, 0.f, {scale_(origin.x()), scale_(origin.y())});
-            } else {
-                m_fake_wipe_tower.set_fake_extrusion_data(wipe_tower.position(), wipe_tower.width(), wipe_tower.get_wipe_tower_height(),
-                                                            config().initial_layer_print_height, m_wipe_tower_data.depth,
-                                                            m_wipe_tower_data.z_and_depth_pairs, m_wipe_tower_data.brim_width,
-                                                            config().wipe_tower_rotation_angle, config().wipe_tower_cone_angle,
-                                                            {scale_(origin.x()), scale_(origin.y())});
-            }
-          } 
+                m_wipe_tower_data.used_filament         = wipe_tower.get_used_filament();
+                m_wipe_tower_data.number_of_toolchanges = wipe_tower.get_number_of_toolchanges();
+                m_wipe_tower_data.construct_mesh(wipe_tower.width(), wipe_tower.get_depth(), wipe_tower.get_wipe_tower_height(),
+                                                    wipe_tower.get_brim_width(),
+                                                    config().prime_tower_enhance_type == PrimeTowerEnhanceType::pteCone,
+                                                    m_wipe_tower_data.stable_cone, &wipe_tower.get_outer_wall());
+                const Vec3d origin = Vec3d::Zero();
+                if (config().prime_tower_enhance_type == PrimeTowerEnhanceType::pteCornerRib && m_wipe_tower_data.bbx.defined) {
+                    const Vec2d collision_size = m_wipe_tower_data.bbx.size();
+                    const Vec2f collision_pos = wipe_tower.position() +
+                        (Eigen::Rotation2Dd(Geometry::deg2rad(config().wipe_tower_rotation_angle.value)) * m_wipe_tower_data.bbx.min).cast<float>();
+                    m_fake_wipe_tower.set_fake_extrusion_data(
+                        collision_pos, float(collision_size.x()),
+                        wipe_tower.get_wipe_tower_height(), config().initial_layer_print_height, float(collision_size.y()), {}, 0.f,
+                        config().wipe_tower_rotation_angle, 0.f, {scale_(origin.x()), scale_(origin.y())});
+                } else {
+                    m_fake_wipe_tower.set_fake_extrusion_data(wipe_tower.position(), wipe_tower.width(), wipe_tower.get_wipe_tower_height(),
+                                                                config().initial_layer_print_height, m_wipe_tower_data.depth,
+                                                                m_wipe_tower_data.z_and_depth_pairs, m_wipe_tower_data.brim_width,
+                                                                config().wipe_tower_rotation_angle, config().wipe_tower_cone_angle,
+                                                                {scale_(origin.x()), scale_(origin.y())});
+                }
+            };
+            regenerate({});
+            if (!timelapse_tower_only)
+                m_regenerate_idle_purge_tower = std::move(regenerate);
+          }
 
     } else {
         // Initialize the wipe tower.
@@ -5928,7 +6711,7 @@ DynamicConfig PrintStatistics::config() const
     config.set_key_value("print_time", new ConfigOptionString(normal_print_time));
     config.set_key_value("normal_print_time", new ConfigOptionString(normal_print_time));
     config.set_key_value("silent_print_time", new ConfigOptionString(silent_print_time));
-    config.set_key_value("used_filament", new ConfigOptionFloat(round(this->total_used_filament / 10.) / 100.00));//只保留小数点后2位
+    config.set_key_value("used_filament", new ConfigOptionFloat(round(this->total_used_filament / 10.) / 100.00));//?????????????????????2???
     config.set_key_value("extruded_volume",           new ConfigOptionFloat(this->total_extruded_volume));
     config.set_key_value("total_cost",                new ConfigOptionFloat(this->total_cost));
     config.set_key_value("total_toolchanges",         new ConfigOptionInt(this->total_toolchanges));
@@ -5980,7 +6763,7 @@ std::string PrintStatistics::finalize_output_path(const std::string &path_in) co
 
      const double filament_shrinkage_compensation_xy = m_config.filament_shrink.get_at(extruders.front());
      const double filament_shrinkage_compensation_z  = m_config.filament_shrinkage_compensation_z.get_at(extruders.front());
-    // TODO: 混色默认取第一个物理耗材的收缩率，跟混色成员耗材无关
+    // TODO: ??????????????????????????????????????????????????????????????????????????????
      for (unsigned int extruder : extruders) {
          if (filament_shrinkage_compensation_xy != m_config.filament_shrink.get_at(extruder) ||
              filament_shrinkage_compensation_z  != m_config.filament_shrinkage_compensation_z.get_at(extruder)) {
@@ -6124,10 +6907,23 @@ const std::string PrintStatistics::TotalFilamentUsedWipeTowerValueMask = "; tota
 #define JSON_EXTRUSION_WIDTH                   "width"
 #define JSON_EXTRUSION_HEIGHT                  "height"
 #define JSON_EXTRUSION_ROLE                    "role"
+#define JSON_EXTRUSION_CUSTOMIZE_FLAG          "customize_flag"
 #define JSON_EXTRUSION_NO_EXTRUSION            "no_extrusion"
 #define JSON_EXTRUSION_LOCKED_ZAG_SKELETON    "locked_zag_skeleton"
 #define JSON_EXTRUSION_LOOP_ROLE               "loop_role"
+#define JSON_FLOATING_SHELL_CACHE                "floating_shell_cache"
 
+// Bump when floating-shell path generation changes independently of its settings.
+static constexpr int FLOATING_SHELL_PATH_ALGORITHM_REVISION = 8;
+
+static json floating_shell_cache_signature(const PrintObject& object)
+{
+    return {
+        {"path_algorithm_revision", FLOATING_SHELL_PATH_ALGORITHM_REVISION},
+        {"detect_narrow_internal_solid_infill", object.config().detect_narrow_internal_solid_infill.value},
+        {"detect_floating_vertical_shell", object.config().detect_floating_vertical_shell.value}
+    };
+}
 
 static void to_json(json& j, const Points& p_s) {
     for (const Point& p : p_s)
@@ -6220,6 +7016,7 @@ static void to_json(json& j, const ExtrusionPath& extrusion_path) {
     j[JSON_EXTRUSION_WIDTH] = extrusion_path.width;
     j[JSON_EXTRUSION_HEIGHT] = extrusion_path.height;
     j[JSON_EXTRUSION_ROLE] = extrusion_path.role();
+    j[JSON_EXTRUSION_CUSTOMIZE_FLAG] = static_cast<int>(extrusion_path.get_customize_flag());
     j[JSON_EXTRUSION_NO_EXTRUSION] = extrusion_path.is_force_no_extrusion();
     j[JSON_EXTRUSION_LOCKED_ZAG_SKELETON] = extrusion_path.is_locked_zag_skeleton();
 }
@@ -6499,6 +7296,8 @@ static void from_json(const json& j, ExtrusionPath& extrusion_path) {
     extrusion_path.width                  =    j[JSON_EXTRUSION_WIDTH];
     extrusion_path.height                 =    j[JSON_EXTRUSION_HEIGHT];
     extrusion_path.set_extrusion_role(j[JSON_EXTRUSION_ROLE]);
+    extrusion_path.set_customize_flag(static_cast<CustomizeFlag>(
+        j.value(JSON_EXTRUSION_CUSTOMIZE_FLAG, static_cast<int>(CustomizeFlag::cfNone))));
     extrusion_path.set_force_no_extrusion(j[JSON_EXTRUSION_NO_EXTRUSION]);
     if (j.contains(JSON_EXTRUSION_LOCKED_ZAG_SKELETON))
         extrusion_path.set_locked_zag_skeleton(j[JSON_EXTRUSION_LOCKED_ZAG_SKELETON]);
@@ -6875,6 +7674,7 @@ int Print::export_cached_data(const std::string& directory, bool with_space)
 
             root_json[JSON_OBJECT_NAME] = model_obj->name;
             root_json[JSON_IDENTIFY_ID] = identify_id;
+            root_json[JSON_FLOATING_SHELL_CACHE] = floating_shell_cache_signature(*obj);
 
             //export the layers
             std::vector<json> layers_json_vector(obj->layer_count());
@@ -7135,8 +7935,12 @@ int Print::load_cached_data(const std::string& directory)
         PrintObject *obj = object_filenames[obj_index].second;
 
         try {
-            //boost::nowide::ifstream ifs(file_name);
-            //ifs >> root_json;
+            if (!root_json.contains(JSON_FLOATING_SHELL_CACHE) ||
+                root_json.at(JSON_FLOATING_SHELL_CACHE) != floating_shell_cache_signature(*obj)) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__
+                    << ": floating-shell cache settings or path revision differ, re-slice required";
+                return CLI_IMPORT_CACHE_DATA_CAN_NOT_USE;
+            }
 
             std::string name = root_json.at(JSON_OBJECT_NAME);
             int identify_id = root_json.at(JSON_IDENTIFY_ID);

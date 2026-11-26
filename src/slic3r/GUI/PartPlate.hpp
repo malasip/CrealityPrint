@@ -1,6 +1,7 @@
 ﻿#ifndef __part_plate_hpp_
 #define __part_plate_hpp_
 
+#include <functional>
 #include <vector>
 #include <set>
 #include <array>
@@ -109,6 +110,12 @@ private:
     bool m_slice_result_valid;
     bool m_apply_invalid {false};
     std::string m_validate_error_message;  // Store validation error message for analytics
+    AIRecommendationMetrics m_ai_pending_metrics;
+    AIRecommendationMetrics m_ai_file_metrics;
+    bool m_ai_metrics_pending = false;
+    std::string m_ai_metrics_path;
+    uintmax_t m_ai_metrics_size = 0;
+    int64_t m_ai_metrics_mtime = 0;
     float m_slice_percent;
 
     Print *m_print; //Print reference, not own it, no need to serialize
@@ -249,6 +256,16 @@ public:
 
     //clear alll the instances in plate
     void clear(bool clear_sliced_result = true);
+    std::string get_ai_recommend_id();
+    AIRecommendationMetrics capture_ai_recommendation_metrics(const Model& model) const;
+    void begin_ai_recommendation_slice(const AIRecommendationMetrics& metrics) {
+        m_ai_pending_metrics = metrics;
+        m_ai_metrics_pending = true;
+    }
+    void finish_ai_recommendation_slice(bool success);
+    void bind_ai_recommendation_file(const AIRecommendationMetrics& metrics, const std::string& path);
+    bool ai_recommendation_file_matches(const std::string& path) const;
+    AIRecommendationMetrics ai_recommendation_metrics_for_file(const std::string& path) const;
 
     BedType get_bed_type(bool load_from_project = false) const;
     void set_bed_type(BedType bed_type);
@@ -287,7 +304,7 @@ public:
     void set_index(int index);
 
     //get the plate's index
-    int get_index() { return m_plate_index; }
+    int get_index() const { return m_plate_index; }
 
     // SoftFever
     //get the plate's name
@@ -327,7 +344,11 @@ public:
     BoundingBoxf3 get_gcode_path_bounding_box();
 
     Vec3d get_origin() { return m_origin; }
-    Vec3d estimate_wipe_tower_size(const DynamicPrintConfig & config, const double w, const double d, const double wipe_volume, int plate_extruder_size = 0, bool use_global_objects = false) const;
+    WipeTowerPreviewInput wipe_tower_preview_input(const DynamicPrintConfig& config, int plate_extruder_size = 0, bool use_global_objects = false) const;
+    WipeTowerPreview estimate_wipe_tower_preview(const DynamicPrintConfig& config, int plate_extruder_size = 0, bool use_global_objects = false) const;
+    // Capture model/config on the caller's thread for execution by ArrangeJob.
+    std::function<arrangement::ArrangePolygon()> prepare_wipe_tower_polygon(const DynamicPrintConfig& config, int plate_index,
+                                                                           int plate_extruder_size, bool use_global_objects = false) const;
     arrangement::ArrangePolygon estimate_wipe_tower_polygon(const DynamicPrintConfig & config, int plate_index, int plate_extruder_size = 0, bool use_global_objects = false) const;
     std::vector<int> get_extruders(bool conside_custom_gcode = false) const;
     std::vector<int> get_model_volume_extruders() const;

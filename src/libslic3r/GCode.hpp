@@ -11,6 +11,7 @@
 #include "PrintConfig.hpp"
 #include "GCode/AvoidCrossingPerimeters.hpp"
 #include "GCode/CoolingBuffer.hpp"
+#include "GCode/CustomFanControl.hpp"
 #include "GCode/FanMover.hpp"
 #include "GCode/RetractWhenCrossingPerimeters.hpp"
 #include "GCode/SpiralVase.hpp"
@@ -22,10 +23,14 @@
 #include "GCode/ThumbnailData.hpp"
 #include "libslic3r/ObjectID.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
+#include "FDM/NoWipeTowerPrintStart.hpp"
+#include "FDM/WipeTowerIdlePurge.hpp"
+#include "Fill/Tower/FillLayerFilamentWipePacking.hpp"
 
 #include "GCode/PressureEqualizer.hpp"
 #include "GCode/SmoothSpeedAndAcc.hpp"
 #include "GCode/SmallAreaInfillFlowCompensator.hpp"
+#include "GCode/InfillStartSpeed.hpp"
 
 #include <memory>
 #include <map>
@@ -39,6 +44,9 @@ namespace Slic3r {
 
 // Forward declarations.
 class GCode;
+class TimeFlushToolchanges;
+class WipeTowerTiming;
+struct TimeFlushToolchange;
 class Print;
 class PrintObject;
 
@@ -54,6 +62,7 @@ public:
     OozePrevention() : enable(false) {}
     std::string pre_toolchange(GCode &gcodegen);
     std::string post_toolchange(GCode &gcodegen);
+    std::string temperature_wait(const GCode &gcodegen) const;
 
 private:
     int _get_temp(const GCode& gcodegen) const;
@@ -94,7 +103,8 @@ public:
         const Vec3d                                                  plate_origin,
         const std::vector<WipeTower::ToolChangeResult>              &priming,
         const std::vector<std::vector<WipeTower::ToolChangeResult>> &tool_changes,
-        const WipeTower::ToolChangeResult                           &final_purge) :
+        const WipeTower::ToolChangeResult                           &final_purge,
+        bool                                                          timelapse_tower_only = false) :
         m_left(/*float(print_config.wipe_tower_x.value)*/ 0.f),
         m_right(float(/*print_config.wipe_tower_x.value +*/ print_config.prime_tower_width.value)),
         m_wipe_tower_pos(float(print_config.wipe_tower_x.get_at(plate_idx)), float(print_config.wipe_tower_y.get_at(plate_idx))),
@@ -103,6 +113,7 @@ public:
         m_priming(priming),
         m_tool_changes(tool_changes),
         m_final_purge(final_purge),
+        m_timelapse_tower_only(timelapse_tower_only),
         m_layer_idx(-1),
         m_tool_change_idx(0),
         m_plate_origin(plate_origin),
@@ -117,6 +128,7 @@ public:
     std::string prime(GCode &gcodegen);
     void next_layer() { ++ m_layer_idx; m_tool_change_idx = 0; }
     std::string tool_change(GCode &gcodegen, int extruder_id, bool finish_layer);
+    std::string timelapse_tower_layer(GCode &gcodegen);
     bool is_empty_wipe_tower_gcode(GCode &gcodegen, int extruder_id, bool finish_layer);
     std::string finalize(GCode &gcodegen);
     std::vector<float> used_filament_length() const;
@@ -128,6 +140,7 @@ public:
     void set_creality_cfs(bool cfs) { m_isCrealityCFS = cfs; }
 
     bool enable_timelapse_print() const { return m_enable_timelapse_print; }
+    bool tower_only() const { return m_timelapse_tower_only; }
     void set_wipe_tower_depth(float depth) { m_wipe_tower_depth = depth; }
     void set_wipe_tower_bbx(const BoundingBoxf& bbx) { m_wipe_tower_bbx = bbx; }
 
@@ -183,6 +196,7 @@ private:
     bool                                                         m_single_extruder_multi_material;
     bool                                                         m_extruder_is_offset;
     bool                                                         m_enable_timelapse_print;
+    bool                                                         m_timelapse_tower_only;
     bool                                                         m_is_first_print;
     bool                                                         m_isCrealityCFS;
 
@@ -212,6 +226,9 @@ struct LayerResult {
     // Is indicating if this LayerResult should be processed, or it is just inserted artificial LayerResult.
     // It is used for the pressure equalizer because it needs to buffer one layer back.
     bool        nop_layer_result { false };
+    // Captured by parsing and carried with this layer across pipeline stages.
+    // The writer must not read the parser's concurrently changing position.
+    float       cooling_layer_end_z { 0.f };
 
     static LayerResult make_nop_layer_result() { return {"", std::numeric_limits<coord_t>::max(), false, false, 0, 0, true}; }
 };
@@ -263,7 +280,20 @@ public:
 
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
-    void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    // A candidate is published only after its timing is verified. False means no file was published.
+    bool            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr,
+                              ThumbnailsGeneratorCallback thumbnail_cb = nullptr, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb = nullptr,
+                              const std::function<bool(const std::vector<float>&)>& accept_tower_plan = {}, WipeTowerTiming* timing = nullptr);
+
+    void analyze_idle_purges(Print* print, const char* path, WipeTowerTiming* timing = nullptr) {
+        m_idle_purge_analysis = true;
+        try { do_export(print, path, nullptr, {}, {}, {}, timing); }
+        catch (...) { m_idle_purge_analysis = false; throw; }
+        m_idle_purge_analysis = false;
+    }
+    const std::vector<float>& idle_purge_events() const { return m_idle_purge_events; }
+    using NoTowerIdlePurgeEvents = std::vector<std::pair<FillTower::LayerFilamentWipePackingTransition, float>>;
+    const NoTowerIdlePurgeEvents& no_tower_idle_purge_events() const { return m_no_tower_idle_purge_events; }
 
     //BBS: set offset for gcode writer
     void set_gcode_offset(double x, double y) { m_writer.set_xy_offset(x, y); m_processor.set_xy_offset(x, y);}
@@ -300,8 +330,10 @@ public:
                               bool exact_target_z = false);
     bool            needs_retraction(const Polyline& travel, ExtrusionRole role, LiftType& lift_type);
     std::string     retract(bool toolchange = false, bool is_last_retraction = false, LiftType lift_type = LiftType::NormalLift);
-    std::string     unretract(const double limitSpeed = 0.0f) { return m_writer.unlift(limitSpeed) + m_writer.unretract(); }
-    std::string     set_extruder(unsigned int extruder_id, double print_z, bool by_object = false, bool change_tool = true, bool run_change_filament_gcode = true);
+    std::string     unretract(const double limitSpeed = 0.0f);
+    std::string     unretract(const double limitSpeed, bool model_entry);
+    std::string     set_extruder(unsigned int extruder_id, double print_z, bool by_object = false, bool change_tool = true, bool run_change_filament_gcode = true,
+                                 const Vec2f* tool_change_pos_on_plate = nullptr);
     std::string  set_extruder_new(unsigned int extruder_id,
                                           double       print_z,
                                           float        trc_wipe_volume,
@@ -309,10 +341,12 @@ public:
                                           float        wipe_pos_y,
                                           float        max_wipe_x,
                                           float        max_wipe_y,
+                                          const Vec2f& tool_change_pos_on_plate,
                                           bool         by_object   = false,
                                           bool         change_tool = true,
                                           const FilamentChangeTopology* filament_change_topology = nullptr,
-                                          float        wipe_tower_tail_flush_length = 0.f);
+                                          float        wipe_tower_tail_flush_length = 0.f,
+                                          const std::vector<std::pair<Vec2f, Vec2f>>& outer_wall_wipe_segments = {});
 #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
     void            set_toolchange_source_object(const PrintObject *print_object);
     void            set_toolchange_target_object(const PrintObject *print_object);
@@ -387,7 +421,9 @@ public:
 private:
     class GCodeOutputStream {
     public:
-        GCodeOutputStream(FILE *f, GCodeProcessor &processor) : f(f), m_processor(processor) {}
+        GCodeOutputStream(FILE *f, GCodeProcessor &processor, bool buffer_candidate, WipeTowerTiming* timing)
+            : f(f), m_processor(processor), m_buffer_candidate(buffer_candidate), m_timing(timing) {}
+        bool save_candidate(const std::string& path);
         ~GCodeOutputStream() { this->close(); }
 
         bool is_open() const { return f; }
@@ -401,6 +437,17 @@ private:
         void write(const char* what);
         void write_with_noprocess(const std::string& what);
         void process_gcode(const std::string& gcode);
+        void write_layer_end_position();
+        void configure_time_flush(const DynamicPrintConfig& config, double interval, const std::string& script,
+                                  std::shared_ptr<TimeFlushToolchanges> toolchanges);
+        std::string process_and_build_time_flush(const std::string& gcode);
+        void set_idle_purge_events(std::vector<float>* events, NoTowerIdlePurgeEvents* no_tower_events) {
+            m_idle_purge_events = events;
+            m_no_tower_idle_purge_events = no_tower_events;
+        }
+        bool collecting_idle_purge_events() const { return m_idle_purge_events != nullptr; }
+        bool time_flush_enabled() const { return m_idle_purge_events || m_time_flush_toolchanges || m_time_flush_skip_tower_travel ||
+            (m_time_flush_interval > 0.0 && !m_time_flush_script.empty()); }
         // Write a string into a file.
         // Add a newline, if the string does not end with a newline already.
         // Used to export a custom G-code section processed by the PlaceholderParser.
@@ -410,10 +457,37 @@ private:
         void write_format(const char* format, ...);
         void write_md5(std::string src_gcode_file);
     private:
+        WipeTowerIdlePurgeClock m_idle_purge_clock;
+        size_t m_pending_idle_purge = size_t(-1);
+        float m_pending_idle_purge_minimum = 0.f;
+        std::vector<float>* m_idle_purge_events = nullptr;
+        NoTowerIdlePurgeEvents* m_no_tower_idle_purge_events = nullptr;
+        bool m_pending_no_tower_idle_purge = false;
         FILE *f = nullptr;
         GCodeProcessor &m_processor;
+        void write_bytes(const char* data, size_t size);
+        void record_tower_change(const std::string& line);
+        bool m_buffer_candidate;
+        size_t m_buffer_size = 0;
+        std::vector<std::string> m_buffer;
+        WipeTowerTiming* m_timing;
+        const DynamicPrintConfig* m_time_flush_config = nullptr;
+        std::string m_time_flush_script;
+        double m_time_flush_interval = 0.0;
+        double m_time_flush_baseline = -1.0;
+        double m_time_flush_feedrate = 0.0;
+        CustomFanControlTracker m_time_flush_model_fan;
+        bool m_time_flush_skip_tower_travel = false;
+        DynamicConfig m_time_flush_layer_context;
+        std::shared_ptr<TimeFlushToolchanges> m_time_flush_toolchanges;
     };
-    void            _do_export(Print &print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb);
+    bool m_idle_purge_analysis = false;
+    bool m_track_no_tower_idle_changes = false;
+    std::vector<float> m_idle_purge_events;
+    NoTowerIdlePurgeEvents m_no_tower_idle_purge_events;
+    std::optional<FillTower::LayerFilamentWipePackingTransition> m_no_tower_idle_change;
+    const Print* m_no_tower_thermal_purge_print = nullptr;
+    void            _do_export(Print &print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb);
 
     static std::vector<LayerToPrint>        		                   collect_layers_to_print(const PrintObject &object);
     static std::vector<std::pair<coordf_t, std::vector<LayerToPrint>>> collect_layers_to_print(const Print &print);
@@ -573,7 +647,12 @@ private:
 
     std::string     extrude_perimeters(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool is_first_layer, bool is_infill_first);
     std::string     extrude_skin(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region);
-    std::string     extrude_infill(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool ironing, double speed = -1., bool use_skeleton_wipe_line_width = false, bool use_skeleton_wipe_speed = false);
+    struct NoWipeTowerPrintStartOverride {
+        std::unique_ptr<ExtrusionEntity> output;
+        Point original_start = Point::Zero();
+        size_t region_idx = size_t(-1);
+    };
+    std::string     extrude_infill(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool ironing, double speed = -1., bool use_skeleton_wipe_line_width = false, bool use_skeleton_wipe_speed = false, const NoWipeTowerPrintStartOverride* print_start = nullptr);
     std::string extrude_support(const ExtrusionEntityCollection& support_fills, const ExtrusionRole support_extrusion_role);
 
     // ----- Mixed sub-layer emission (phase B) -----
@@ -677,6 +756,10 @@ private:
     bool m_enable_exclude_object;
     std::vector<size_t> m_label_objects_ids;
     std::string _encode_label_ids_to_base64(std::vector<size_t> ids);
+
+    // Creality: id/name mapping for the exclude-object feature (Klipper flavor only), handed to GCodeProcessor
+    // before the body is analyzed. END_POS and END_OFFSET (and the trailing block) are filled by GCodeProcessor.
+    std::vector<ExcludeObjectEndInfo> m_exclude_object_end_infos;
     // Orca
     bool m_is_overhang_fan_on;
     bool m_is_supp_interface_fan_on;
@@ -693,6 +776,17 @@ private:
     // Current layer processed. In sequential printing mode, only a single copy will be printed.
     // In non-sequential mode, all its copies will be printed.
     const Layer*                        m_layer;
+    std::shared_ptr<TimeFlushToolchanges> m_time_flush_toolchanges;
+    int m_last_time_flush_toolchange = -1;
+    std::shared_ptr<TimeFlushToolchange> m_model_time_flush;
+    int m_model_time_flush_id = -1;
+    std::string record_no_tower_idle_change(unsigned int tool, coordf_t print_z);
+    std::string begin_model_time_flush(unsigned int tool, coordf_t print_z);
+    bool                                m_time_flush_layer_safe = false;
+    bool                                m_time_flush_uses_tower = false;
+    std::string time_flush_tower_marker(const Vec2d& target) const;
+    std::string time_flush_tower_entry(std::string travel, const Vec3d& departure, bool eligible) const;
+    std::string time_flush_infill_marker(ExtrusionRole role) const;
     // m_layer is an object layer and it is being printed over raft surface.
     bool                                m_object_layer_over_raft;
     //double                              m_volumetric_speed;
@@ -710,6 +804,8 @@ private:
     float                               m_last_width{ 0.0f };
     double                              m_skeleton_flush_line_width{ 0.0 };
     bool                                m_skeleton_flush_slowdown_speed_active{ false };
+    InfillStartSpeed                    m_infill_start_speed;
+    void                                reset_infill_start_speed(unsigned int extruder_id);
    
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
     double                              m_last_mm3_per_mm;
@@ -776,6 +872,11 @@ private:
     bool m_need_change_layer_lift_z = false;
     int m_start_gcode_filament = -1;
     bool m_solid_skeleton_mode_active = false;
+    bool m_no_wipe_tower_no_purge_mode_active = false;
+    size_t m_no_wipe_tower_external_flush_count = 0;
+    NoWipeTowerPrintStartHistory m_no_wipe_tower_print_start_history;
+    coord_t m_no_wipe_tower_print_start_z = std::numeric_limits<coord_t>::min();
+    size_t m_no_wipe_tower_print_start_layer = 0;
     bool m_flush_into_skeleton_packing_mode_active = false;
     size_t m_solid_skeleton_start_corner_index = 0;
     std::map<std::tuple<const PrintObject*, unsigned int, unsigned int, coord_t, coord_t>, size_t> m_solid_skeleton_start_corner_indices;
@@ -815,7 +916,8 @@ private:
     int get_bed_temperature(const int extruder_id, const bool is_first_layer, const BedType bed_type,
         const std::vector<unsigned int>* extruder_ids = nullptr) const;
 
-    std::string _extrude(const ExtrusionPath &path, std::string description = "", double speed = -1);
+    std::string _extrude(const ExtrusionPath &path, std::string description = "", double speed = -1,
+                         const ExtrusionPath *previous_path = nullptr, const ExtrusionPath *next_path = nullptr);
     std::string set_wipe_tower_print_acceleration();
     std::string inject_wipe_tower_print_acceleration(std::string tower_gcode);
     ExtrusionPaths set_speed_transition(ExtrusionPaths& paths);
@@ -827,7 +929,13 @@ private:
     double get_speed_coor_x(double speed);
     void print_machine_envelope(GCodeOutputStream &file, Print &print);
     void _print_first_layer_bed_temperature(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait);
-    void _print_first_layer_extruder_temperatures(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait);
+    void _print_first_layer_extruder_temperatures(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait, bool current_extruder_only = false);
+    // Captures the completed tower toolchange temperature/tool until departure wiping is done.
+    std::string m_pending_temperature_wait_after_tower;
+    // Restore the model layer Z after departure retract/wipe from a low tower.
+    bool m_pending_low_tower_z_restore = false;
+    std::string take_pending_temperature_wait_after_tower();
+    std::string wait_for_temperature_before_model() const;
     std::string restore_motion_limits_after_toolchange();
 
     // On the first printing layer. This flag triggers first layer speeds.

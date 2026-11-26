@@ -3,6 +3,7 @@
 #include "GLCanvas3D.hpp"
 
 #include <igl/unproject.h>
+#include <unordered_map>
 
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -26,6 +27,7 @@
 #include "UITour.hpp"
 #include "Tab.hpp"
 #include "GUI_Preview.hpp"
+#include "GCodeRenderer/PreviewLayerRange.hpp"
 #include "OpenGLManager.hpp"
 #include "LinuxDisplayBackend.hpp"
 #include "Plater.hpp"
@@ -2278,7 +2280,22 @@ void GLCanvas3D::render(bool only_init)
         camera.requires_zoom_to_volumes = false;
     }
 
-    camera.apply_projection(_max_bounding_box(true, true, true));
+    BoundingBoxf3 projection_box = _max_bounding_box(true, true, true);
+    // Preview copies are not yet part of the scene volumes. Include their
+    // actual bounds before computing the camera's near and far clipping planes.
+    const bool has_clone_preview =
+        (m_gizmos.is_running() && m_gizmos.get_current_type() == GLGizmosManager::Clone) ||
+        (m_canvas_type == CanvasView3D &&
+         (m_extra_render_callbacks[static_cast<size_t>(ERenderEvent::ObjectCloneOptions)] ||
+          (m_extra_render_callbacks[static_cast<size_t>(ERenderEvent::FillBedOptions)] && get_arrange_settings().checkerboard_layout)));
+    if (has_clone_preview) {
+        for (unsigned int volume_idx : m_selection.get_volume_idxs()) {
+            const BoundingBoxf3 preview_box = m_volumes.volumes[volume_idx]->clone_preview_bounding_box();
+            if (preview_box.defined)
+                projection_box.merge(preview_box);
+        }
+    }
+    camera.apply_projection(projection_box);
 
     const std::array<int, 4>& viewport    = camera.get_viewport();
     OpenGLManager&            ogl_manager = wxGetApp().get_opengl_manager();
@@ -2406,12 +2423,6 @@ void GLCanvas3D::render(bool only_init)
 #if ENABLE_RENDER_SELECTION_CENTER
     _render_selection_center();
 #endif // ENABLE_RENDER_SELECTION_CENTER
-
-    // we need to set the mouse's scene position here because the depth buffer
-    // could be invalidated by the following gizmo render methods
-    // this position is used later into on_mouse() to drag the objects
-    if (m_picking_enabled)
-        m_mouse.scene_position = _mouse_to_3d(m_mouse.position.cast<coord_t>());
 
     // sidebar hints need to be rendered before the gizmos because the depth buffer
     // could be invalidated by the following gizmo render methods
@@ -2713,6 +2724,9 @@ void GLCanvas3D::ensure_on_bed(unsigned int object_idx, bool allow_negative_z)
 
     for (GLVolume* volume : m_volumes.volumes) {
         if (volume->object_idx() == (int) object_idx && !volume->is_modifier) {
+            const ModelInstance* model_instance = get_model_instance(*volume, *m_model);
+            if (!model_instance || !model_instance->auto_drop)
+                continue;
             double                    min_z    = volume->transformed_convex_hull_bounding_box().min.z();
             std::pair<int, int>       instance = std::make_pair(volume->object_idx(), volume->instance_idx());
             InstancesToZMap::iterator it       = instances_min_z.find(instance);
@@ -2784,6 +2798,37 @@ void GLCanvas3D::mirror_selection(Axis axis)
 // 3) SLA support meshes for their respective ModelObjects / ModelInstances
 // 4) Wipe tower preview
 // 5) Out of bed collision status & message overlay (texture)
+static bool wipe_tower_preview_config_matches(const DynamicPrintConfig& current, const DynamicPrintConfig& sliced)
+{
+    // Inactive plates may keep valid results until their next background apply.
+    // Compare shape inputs, not backend-derived values such as retraction overrides.
+    static const std::set<std::string> shape_keys {
+        "printer_model", "printable_area", "bed_exclude_area", "nozzle_diameter",
+        "enable_prime_tower", "single_extruder_multi_material", "purge_in_prime_tower",
+        "prime_volume", "timelapse_type", "layer_height", "initial_layer_print_height",
+        "filament_diameter", "filament_flow_ratio", "filament_shrink", "filament_shrinkage_compensation_z",
+        "filament_minimal_purge_on_wipe_tower", "filament_adhesiveness_category", "filament_type",
+        "filament_pre_flush_volume",
+        "filament_pre_flush_tower_time",
+        "filament_pre_flush_tower_volume",
+        "filament_ramming_parameters", "enable_filament_ramming", "wiping_volumes_extruders",
+        "print_sequence", "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums",
+        "bottom_fill_flush_layers", "top_fill_flush_layers", "enable_mixed_color_sublayer", "mixed_filament_definitions"
+    };
+    for (const auto& key : current.keys()) {
+        // Positions are applied when loading the mesh; other plates' positions do not change its shape.
+        if (key == "wipe_tower_x" || key == "wipe_tower_y")
+            continue;
+        if (shape_keys.count(key) == 0 && !boost::starts_with(key, "prime_tower_") &&
+            !boost::starts_with(key, "wipe_tower_") && !boost::starts_with(key, "flush_"))
+            continue;
+        const ConfigOption* old_option = sliced.option(key);
+        if (old_option == nullptr || *old_option != *current.option(key))
+            return false;
+    }
+    return true;
+}
+
 void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_refresh)
 {
     if (m_canvas == nullptr || m_config == nullptr || m_model == nullptr)
@@ -3264,25 +3309,31 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
     // BBS
     if (printer_technology == ptFFF && m_config->has("filament_colour") && (m_canvas_type != ECanvasType::CanvasAssembleView)) {
         // Should the wipe tower be visualized ?
-        unsigned int filaments_count = (unsigned int) dynamic_cast<const ConfigOptionStrings*>(m_config->option("filament_colour"))
-                                           ->values.size();
+        const DynamicPrintConfig preview_config = wxGetApp().preset_bundle->full_config();
+        const unsigned int filaments_count =
+            static_cast<unsigned int>(preview_config.option<ConfigOptionStrings>("filament_colour")->values.size());
 
-        bool wt = dynamic_cast<const ConfigOptionBool*>(m_config->option("enable_prime_tower"))->value;
-        auto co = dynamic_cast<const ConfigOptionEnum<PrintSequence>*>(m_config->option<ConfigOptionEnum<PrintSequence>>("print_sequence"));
+        const bool wt = preview_config.opt_bool("enable_prime_tower");
+        const auto co = preview_config.option<ConfigOptionEnum<PrintSequence>>("print_sequence");
+        const bool background_update_pending = wxGetApp().plater()->is_background_process_update_scheduled();
 
-        const DynamicPrintConfig& dconfig           = wxGetApp().preset_bundle->prints.get_edited_preset().config;
-        auto                      timelapse_type    = dconfig.option<ConfigOptionEnum<TimelapseType>>("timelapse_type");
-        bool                      timelapse_enabled = timelapse_type ? (timelapse_type->value == TimelapseType::tlSmooth) : false;
-        const Print*              print             = m_process->fff_print();
-
-        bool purge_in_prime_tower      = print->config().purge_in_prime_tower;
-        bool proj_purge_in_prime_tower = dynamic_cast<const ConfigOptionBool*>(
-                                             wxGetApp().preset_bundle->printers.get_edited_preset().config.option("purge_in_prime_tower"))
-                                             ->value;
-        if (wt && (purge_in_prime_tower == proj_purge_in_prime_tower)) {
+        // An unsynchronized Print must not hide the estimate for the current project.
+        if (wt) {
             for (int plate_id = 0; plate_id < n_plates; plate_id++) {
                 // If print ByObject and there is only one object in the plate, the wipe tower is allowed to be generated.
                 PartPlate* part_plate = ppl.get_plate(plate_id);
+                if (part_plate->printable_instance_size() == 0)
+                    continue;
+
+                // Match slicing's configuration merge, including this plate's overrides.
+                DynamicPrintConfig plate_config = preview_config;
+                plate_config.apply(*part_plate->config());
+                PrintConfig preview_print_config;
+                preview_print_config.apply(plate_config, true);
+                if (!preview_print_config.enable_prime_tower.value)
+                    continue;
+                const bool timelapse_enabled = preview_print_config.timelapse_type.value == TimelapseType::tlSmooth;
+
                 if (part_plate->get_print_seq() == PrintSequence::ByObject ||
                     (part_plate->get_print_seq() == PrintSequence::ByDefault && co != nullptr && co->value == PrintSequence::ByObject)) {
                     if (ppl.get_plate(plate_id)->printable_instance_size() != 1)
@@ -3331,84 +3382,33 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
                 DynamicPrintConfig& proj_cfg = wxGetApp().preset_bundle->project_config;
                 float               x        = dynamic_cast<const ConfigOptionFloats*>(proj_cfg.option("wipe_tower_x"))->get_at(plate_id);
                 float               y        = dynamic_cast<const ConfigOptionFloats*>(proj_cfg.option("wipe_tower_y"))->get_at(plate_id);
-                float               w        = dynamic_cast<const ConfigOptionFloat*>(m_config->option("prime_tower_width"))->value;
-                int                 a        = dynamic_cast<const ConfigOptionFloat*>(m_config->option("wipe_tower_rotation_angle"))->value;
-                a                            = std::abs(a % 360);
-                float tower_brim_width       = dynamic_cast<const ConfigOptionFloat*>(m_config->option("prime_tower_brim_width"))->value;
-                // BBS
-                // float v = dynamic_cast<const ConfigOptionFloat*>(m_config->option("prime_volume"))->value;
-                Vec3d plate_origin = ppl.get_plate(plate_id)->get_origin();
+                const float         a        = float(preview_print_config.wipe_tower_rotation_angle.value);
+                Vec3d plate_origin = part_plate->get_origin();
 
-                const Print*              current_print   = part_plate->fff_print();
-                const auto&               wipe_tower_data = print->wipe_tower_data(current_plate_filaments_count);
-                float                     brim_width      = wipe_tower_data.brim_width;
-                const DynamicPrintConfig& print_cfg       = wxGetApp().preset_bundle->prints.get_edited_preset().config;
-                double                    wipe_vol        = dynamic_cast<const ConfigOptionFloat*>(m_config->option("prime_volume"))->value;
-                Vec3d wipe_tower_size = ppl.get_plate(plate_id)->estimate_wipe_tower_size(print_cfg, w, wipe_tower_data.depth, wipe_vol, current_plate_filaments_count);
+                const Print* current_print = part_plate->fff_print();
+                // Only reuse a mesh from this plate's valid, synchronized slicing result.
+                const bool use_real_wipe_tower =
+                    current_print != nullptr && part_plate->is_slice_result_valid() && !background_update_pending &&
+                    current_print->is_step_done(psWipeTower) &&
+                    wipe_tower_preview_config_matches(plate_config, current_print->full_print_config()) &&
+                    current_print->wipe_tower_data().wipe_tower_mesh_data.has_value();
 
-                BoundingBoxf3 plate_bbox = wxGetApp().plater()->get_partplate_list().get_plate(plate_id)->get_bounding_box();
-                coordf_t      plate_bbox_x_max_local_coord = plate_bbox.max(0) - plate_origin(0);
-                coordf_t      plate_bbox_y_max_local_coord = plate_bbox.max(1) - plate_origin(1);
-
-                if (!current_print->is_step_done(psWipeTower) || !current_print->wipe_tower_data().wipe_tower_mesh_data) {
-                    const float margin            = 15.f;
-                    float       width             = std::max(tower_brim_width, 0.f);
-                    BoundingBox plate_bbox2d      = BoundingBox(scaled(Vec2f(0.f, 0.f)),
-                                                                scaled(Vec2f(plate_bbox_x_max_local_coord, plate_bbox_y_max_local_coord)));
-                    BoundingBox wipe_tower_bbox2d = BoundingBox(scaled(Vec2f(-width, -width)),
-                                                                scaled(Vec2f(wipe_tower_size(0) + width, wipe_tower_size(1) + width)));
-                    wipe_tower_bbox2d.rotate((M_PI / 180.) * a);
-                    wipe_tower_bbox2d.translate(scaled(x), scaled(y));
-                    Vec2f offset = WipeTower::move_box_inside_box(wipe_tower_bbox2d, plate_bbox2d, scaled(margin));
-
-                    if (!is_approx(offset[0], 0.f)) {
-                        x += offset[0];
-                        ConfigOptionFloat wt_x_opt(x);
-                        dynamic_cast<ConfigOptionFloats*>(proj_cfg.option("wipe_tower_x"))->set_at(&wt_x_opt, plate_id, 0);
-                    }
-                    if (!is_approx(offset[1], 0.f)) {
-                        y += offset[1];
-                        ConfigOptionFloat wt_y_opt(y);
-                        dynamic_cast<ConfigOptionFloats*>(proj_cfg.option("wipe_tower_y"))->set_at(&wt_y_opt, plate_id, 0);
-                    }
-
-                    int volume_idx_wipe_tower_new = m_volumes.load_wipe_tower_preview(1000 + plate_id, x + plate_origin(0),
-                                                                                      y + plate_origin(1), (float) wipe_tower_size(0),
-                                                                                      (float) wipe_tower_size(1),
-                                                                                      (float) wipe_tower_size(2), a,
-                                                                                      /*!print->is_step_done(psWipeTower)*/ true,
-                                                                                      brim_width);
+                if (!use_real_wipe_tower) {
+                    const auto tower_preview = wxGetApp().plater()->request_wipe_tower_preview(
+                        plate_id, part_plate->wipe_tower_preview_input(plate_config, current_plate_filaments_count));
+                    if (!tower_preview || tower_preview->tower_mesh.empty())
+                        continue;
+                    // Placement belongs to dragging/arranging, not rendering. Both
+                    // estimates and sliced meshes use the saved tower-local anchor.
+                    int volume_idx_wipe_tower_new = m_volumes.load_wipe_tower_preview(
+                        1000 + plate_id, x + plate_origin.x(), y + plate_origin.y(), *tower_preview, a);
                     int volume_idx_wipe_tower_old = volume_idxs_wipe_tower_old[plate_id];
                     if (volume_idx_wipe_tower_old != -1)
                         map_glvolume_old_to_new[volume_idx_wipe_tower_old] = volume_idx_wipe_tower_new;
                 } else {
-                    Vec2f offset(0.f, 0.f);
-                    if (!current_print->is_step_done(psSlicingFinished)) {
-                        const float margin = 2.f;
-                        Transform3d trafo  = Transform3d::Identity();
-                        trafo.rotate(Eigen::AngleAxisd((M_PI / 180.) * a, Vec3d::UnitZ()));
-                        const auto& tower_mesh_data   = current_print->wipe_tower_data().wipe_tower_mesh_data;
-                        auto        tower_bottom_bbox = get_extents(tower_mesh_data->real_brim_mesh.convex_hull().transform(trafo));
-
-                        tower_bottom_bbox.translate(scaled(x), scaled(y));
-                        tower_bottom_bbox.translate(scaled(plate_origin[0]), scaled(plate_origin[1]));
-
-                        BoundingBoxf3 plate_bbox   = wxGetApp().plater()->get_partplate_list().get_plate(plate_id)->get_build_volume();
-                        BoundingBox   plate_bbox2d = BoundingBox(scaled(Vec2f(plate_bbox.min[0], plate_bbox.min[1])),
-                                                                 scaled(Vec2f(plate_bbox.max[0], plate_bbox.max[1])));
-                        offset                     = WipeTower::move_box_inside_box(tower_bottom_bbox, plate_bbox2d, scaled(margin));
-                        if (!is_approx(offset[0], 0.f)) {
-                            ConfigOptionFloat wt_x_opt(x + offset[0]);
-                            dynamic_cast<ConfigOptionFloats*>(proj_cfg.option("wipe_tower_x"))->set_at(&wt_x_opt, plate_id, 0);
-                        }
-                        if (!is_approx(offset[1], 0.f)) {
-                            ConfigOptionFloat wt_y_opt(y + offset[1]);
-                            dynamic_cast<ConfigOptionFloats*>(proj_cfg.option("wipe_tower_y"))->set_at(&wt_y_opt, plate_id, 0);
-                        }
-                    }
                     int volume_idx_wipe_tower_new =
-                        m_volumes.load_real_wipe_tower_preview(1000 + plate_id, x + plate_origin(0) + offset[0],
-                                                               y + plate_origin(1) + offset[1],
+                        m_volumes.load_real_wipe_tower_preview(1000 + plate_id, x + plate_origin(0),
+                                                               y + plate_origin(1),
                                                                current_print->wipe_tower_data().wipe_tower_mesh_data->real_wipe_tower_mesh,
                                                                current_print->wipe_tower_data().wipe_tower_mesh_data->real_brim_mesh, true,
                                                                a, /*!print->is_step_done(psWipeTower)*/ true, m_initialized);
@@ -3537,7 +3537,7 @@ void GLCanvas3D::load_shells(const Print& print, bool force_previewing)
 
 void GLCanvas3D::set_shell_transparence(float alpha) { m_gcode_viewer.set_shell_transparency(alpha); }
 // BBS: add only gcode mode
-void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult&     gcode_result,
+bool GLCanvas3D::load_gcode_preview(const GCodeProcessorResult&     gcode_result,
                                     const std::vector<std::string>& str_tool_colors,
                                     bool                            only_gcode)
 {
@@ -3562,6 +3562,7 @@ void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult&     gcode_result
     // BBS: init is called in GLCanvas3D.render()
     // when load gcode directly, it is too late
     m_gcode_viewer.init(wxGetApp().get_mode(), wxGetApp().preset_bundle, true);
+    const unsigned int result_id = gcode_result.id;
     m_gcode_viewer.load(gcode_result, *this->fff_print(), wxGetApp().plater()->build_volume(), exclude_bounding_box, wxGetApp().get_mode(),
                         only_gcode);
 
@@ -3578,14 +3579,18 @@ void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult&     gcode_result
     }
 #endif
     // 判断gcode结果是否有效，m_gcode_viewer.load会处理事件循环，导致m_gcode_viewer的m_gcode_result被析构
-    if (!m_gcode_viewer.is_gcode_result_valid()) {
+    // The event loop inside load() can reset the result or switch plates. Check
+    // ownership before dereferencing the original reference again.
+    if (partplate_list.get_current_slice_result() != &gcode_result ||
+        !m_gcode_viewer.is_gcode_result_valid() ||
+        gcode_result.id != result_id || gcode_result.moves.empty()) {
         set_as_dirty();
         request_extra_frame();
-        return;
+        return false;
     }
     // 尝试修复m_gcode_viewer被析构导致闪退的问题
     if (!m_gcode_viewer.get_moves_slider())
-        return;
+        return false;
     m_gcode_viewer.get_moves_slider()->SetHigherValue(m_gcode_viewer.get_moves_slider()->GetMaxValue());
 
     if (wxGetApp().is_editor()) {
@@ -3610,6 +3615,7 @@ void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult&     gcode_result
     request_extra_frame();
 
     BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " end";
+    return true;
 }
 
 void GLCanvas3D::refresh_gcode_preview_render_paths()
@@ -4949,6 +4955,13 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         m_dirty = true;
     };
 
+    // A scene refresh clears hover, and a press may arrive before the next
+    // rendered frame. Resolve the press at its own coordinates, including gizmos.
+    if (evt.LeftDown() && m_picking_enabled && !m_mouse.dragging && !m_gizmos.is_dragging() && !m_rectangle_selection.is_dragging()) {
+        m_mouse.position = pos.cast<double>();
+        _picking_pass();
+    }
+
     if (m_gizmos.on_mouse(evt)) {
         if (m_gizmos.is_running()) {
             _deactivate_arrange_menu();
@@ -5074,7 +5087,7 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         else
             post_event(SimpleEvent(EVT_GLCANVAS_SWITCH_TO_GLOBAL));
     } else if (m_gizmos.get_current_type() != GLGizmosManager::MeshBoolean && isRectangleSelectable(evt) &&
-               !m_rectangle_selection.is_dragging() && m_hover_volume_idxs.empty() && m_picking_enabled &&
+               !m_rectangle_selection.is_dragging() && m_mouse.drag.move_volume_idx == -1 && m_hover_volume_idxs.empty() && m_picking_enabled &&
                m_layers_editing.state != LayersEditing::Editing) // start rectangle selection.
     {
         auto t1 = evt.Dragging();
@@ -5195,7 +5208,7 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                 Vec3d cur_pos    = m_mouse.drag.start_position_3D;
                 // we do not want to translate objects if the user just clicked on an object while pressing shift to remove it from the
                 // selection and then drag
-                if (m_selection.contains_volume(get_first_hover_volume_idx())) {
+                if (m_selection.contains_volume(m_mouse.drag.move_volume_idx)) {
                     const Camera& camera = wxGetApp().plater()->get_camera();
                     if (std::abs(camera.get_dir_forward()(2)) < EPSILON) {
                         // side view -> move selected volumes orthogonally to camera view direction
@@ -5379,14 +5392,14 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                 _update_selection_from_hover();
                 m_rectangle_selection.stop_dragging();
             }
-        } else if (evt.LeftUp() && !m_mouse.ignore_left_up && !m_mouse.dragging && m_hover_volume_idxs.empty() &&
+        } else if (evt.LeftUp() && !m_mouse.ignore_left_up && !m_mouse.dragging && m_mouse.drag.move_volume_idx == -1 && m_hover_volume_idxs.empty() &&
                    m_hover_plate_idxs.empty() && !is_layers_editing_enabled()) {
             // deselect and propagate event through callback
             if ((!any_gizmo_active || !evt.CmdDown()) && m_picking_enabled)
                 deselect_all();
         }
         // BBS Select plate in this 3D canvas.
-        else if (evt.LeftUp() && !m_mouse.dragging && m_picking_enabled && !m_hover_plate_idxs.empty() && (m_canvas_type == CanvasView3D) &&
+        else if (evt.LeftUp() && !m_mouse.dragging && m_mouse.drag.move_volume_idx == -1 && m_picking_enabled && !m_hover_plate_idxs.empty() && (m_canvas_type == CanvasView3D) &&
                  !is_layers_editing_enabled()) {
             int hover_idx = m_hover_plate_idxs.front();
             wxGetApp().plater()->select_plate_by_hover_id(hover_idx);
@@ -5630,6 +5643,26 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
     if (!snapshot_type.empty())
         wxGetApp().plater()->take_snapshot(snapshot_type);
 
+    if (m_selection.is_wipe_tower()) {
+        const GLVolume* tower = m_selection.get_first_volume();
+        WipeTowerInfo position;
+        position.m_plate_idx = tower->object_idx() - 1000;
+        position.m_pos = tower->get_volume_offset().head<2>();
+        // The tower stays on screen while the background update is pending.
+        for (const auto& item : *m_scene_raycaster.get_raycasters(SceneRaycaster::EType::Volume)) {
+            if (item->get_raycaster() == tower->mesh_raycaster.get()) {
+                item->set_transform(tower->world_matrix());
+                break;
+            }
+        }
+        position.apply_wipe_tower();
+        m_selection.notify_instance_update(-1, 0); // Invalidate this plate's slice and thumbnails.
+        reset_sequential_print_clearance();
+        m_dirty = true;
+        post_event(SimpleEvent(EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS));
+        return;
+    }
+
     std::set<std::pair<int, int>> done; // keeps track of modified instances
     bool                          object_moved = false;
 
@@ -5682,7 +5715,8 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
         ModelObject* m       = m_model->objects[i.first];
         const double shift_z = m->get_instance_min_z(i.second);
         // BBS: don't call translate if the z is zero
-        if ((current_printer_technology() == ptSLA || shift_z > SINKING_Z_THRESHOLD) && (shift_z != 0.0f)) {
+        if (m->instances[i.second]->auto_drop && shift_z != 0.0 &&
+            (current_printer_technology() == ptSLA || shift_z > SINKING_Z_THRESHOLD)) {
             const Vec3d shift(0.0, 0.0, -shift_z);
             m_selection.translate(i.first, i.second, shift);
             m->translate_instance(i.second, shift);
@@ -5703,16 +5737,10 @@ void GLCanvas3D::do_move(const std::string& snapshot_type)
         if (wipe_tower_origin == Vec3d::Zero())
             continue;
 
-        PartPlateList&    ppl          = wxGetApp().plater()->get_partplate_list();
-        DynamicConfig&    proj_cfg     = wxGetApp().preset_bundle->project_config;
-        Vec3d             plate_origin = ppl.get_plate(plate_id)->get_origin();
-        ConfigOptionFloat wipe_tower_x(wipe_tower_origin(0) - plate_origin(0));
-        ConfigOptionFloat wipe_tower_y(wipe_tower_origin(1) - plate_origin(1));
-
-        ConfigOptionFloats* wipe_tower_x_opt = proj_cfg.option<ConfigOptionFloats>("wipe_tower_x", true);
-        ConfigOptionFloats* wipe_tower_y_opt = proj_cfg.option<ConfigOptionFloats>("wipe_tower_y", true);
-        wipe_tower_x_opt->set_at(&wipe_tower_x, plate_id, 0);
-        wipe_tower_y_opt->set_at(&wipe_tower_y, plate_id, 0);
+        WipeTowerInfo position;
+        position.m_plate_idx = plate_id;
+        position.m_pos = wipe_tower_origin.head<2>();
+        position.apply_wipe_tower();
     }
 
     reset_sequential_print_clearance();
@@ -5786,7 +5814,8 @@ void GLCanvas3D::do_rotate(const std::string& snapshot_type)
         // BBS: don't call translate if the z is zero
         const double shift_z = m->get_instance_min_z(i.second);
         // leave sinking instances as sinking
-        if ((min_zs.find({i.first, i.second})->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD) && (shift_z != 0.0f)) {
+        if (m->instances[i.second]->auto_drop && shift_z != 0.0 &&
+            (min_zs.find({i.first, i.second})->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD)) {
             const Vec3d shift(0.0, 0.0, -shift_z);
             m_selection.translate(i.first, i.second, shift);
             m->translate_instance(i.second, shift);
@@ -5868,8 +5897,8 @@ void GLCanvas3D::do_scale(const std::string& snapshot_type)
         // BBS: don't call translate if the z is zero
         double shift_z = m->get_instance_min_z(i.second);
         // leave sinking instances as sinking
-        if ((min_zs.empty() || min_zs.find({i.first, i.second})->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD) &&
-            (shift_z != 0.0f)) {
+        if (m->instances[i.second]->auto_drop && shift_z != 0.0 &&
+            (min_zs.empty() || min_zs.find({i.first, i.second})->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD)) {
             Vec3d shift(0.0, 0.0, -shift_z);
             m_selection.translate(i.first, i.second, shift);
             m->translate_instance(i.second, shift);
@@ -5965,8 +5994,8 @@ void GLCanvas3D::do_mirror(const std::string& snapshot_type)
         // BBS: don't call translate if the z is zero
         double shift_z = m->get_instance_min_z(i.second);
         // leave sinking instances as sinking
-        if ((min_zs.empty() || min_zs.find({i.first, i.second})->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD) &&
-            (shift_z != 0.0f)) {
+        if (m->instances[i.second]->auto_drop && shift_z != 0.0 &&
+            (min_zs.empty() || min_zs.find({i.first, i.second})->second >= SINKING_Z_THRESHOLD || shift_z > SINKING_Z_THRESHOLD)) {
             Vec3d shift(0.0, 0.0, -shift_z);
             m_selection.translate(i.first, i.second, shift);
             m->translate_instance(i.second, shift);
@@ -6061,24 +6090,9 @@ GLCanvas3D::WipeTowerInfo GLCanvas3D::get_wipe_tower_info(int plate_idx) const
             DynamicPrintConfig& proj_cfg = wxGetApp().preset_bundle->project_config;
             wti.m_pos                    = Vec2d(proj_cfg.opt<ConfigOptionFloats>("wipe_tower_x")->get_at(plate_idx),
                                                  proj_cfg.opt<ConfigOptionFloats>("wipe_tower_y")->get_at(plate_idx));
-            // BBS: don't support rotation
-            // wti.m_rotation = (M_PI/180.) * proj_cfg->opt_float("wipe_tower_rotation_angle");
-
-            auto& preset        = wxGetApp().preset_bundle->prints.get_edited_preset();
-            float wt_brim_width = preset.config.opt_float("prime_tower_brim_width");
-
-            const BoundingBoxf3& bb = vol->bounding_box();
-            wti.m_bb                = BoundingBoxf{to_2d(bb.min), to_2d(bb.max)};
-            wti.m_bb.offset(wt_brim_width);
-
-            float brim_width = wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_float("prime_tower_brim_width");
-            wti.m_bb.offset((brim_width));
-
-            // BBS: the wipe tower pos might be outside bed
-            PartPlate* plate      = wxGetApp().plater()->get_partplate_list().get_plate(plate_idx);
-            Vec2d      plate_size = plate->get_size();
-            wti.m_pos.x()         = std::clamp(wti.m_pos.x(), 0.0, plate_size(0) - wti.m_bb.size().x());
-            wti.m_pos.y()         = std::clamp(wti.m_pos.y(), 0.0, plate_size(1) - wti.m_bb.size().y());
+            wti.m_rotation = vol->get_volume_rotation().z();
+            const BoundingBoxf3 bb = vol->bounding_box();
+            wti.m_bb = BoundingBoxf{to_2d(bb.min), to_2d(bb.max)};
 
             // BBS: add partplate logic
             wti.m_plate_idx = plate_idx;
@@ -8170,8 +8184,17 @@ void GLCanvas3D::render_thumbnail_internal(ThumbnailData&            thumbnail_d
 {
     // BBS modify visible calc function
     int           plate_idx          = thumbnail_params.plate_id;
-    PartPlate*    plate              = partplate_list.get_plate(plate_idx);
-    BoundingBoxf3 plate_build_volume = plate->get_build_volume();
+    PartPlate*    plate = plate_idx >= 0 ? partplate_list.get_plate(plate_idx) : nullptr;
+    BoundingBoxf3 plate_build_volume;
+    if (plate) {
+        plate_build_volume = plate->get_build_volume();
+    } else {
+        // Global recommendation captures all included instances in one scene.
+        for (const GLVolume* volume : volumes.volumes)
+            if (volume->printable && !volume->is_modifier)
+                plate_build_volume.merge(volume->transformed_bounding_box());
+    }
+    if (!plate_build_volume.defined) return;
     plate_build_volume.min(0) -= Slic3r::BuildVolume::SceneEpsilon;
     plate_build_volume.min(1) -= Slic3r::BuildVolume::SceneEpsilon;
     plate_build_volume.min(2) -= Slic3r::BuildVolume::SceneEpsilon;
@@ -8195,8 +8218,6 @@ void GLCanvas3D::render_thumbnail_internal(ThumbnailData&            thumbnail_d
                 contained = true;
             }
             ret &= contained;
-        } else {
-            ret &= (!v.shader_outside_printer_detection_enabled || !v.is_outside);
         }
         return ret;
     };
@@ -8204,11 +8225,84 @@ void GLCanvas3D::render_thumbnail_internal(ThumbnailData&            thumbnail_d
     static ColorRGBA curr_color;
 
     GLVolumePtrs visible_volumes;
+    std::unordered_map<const GLVolume*, size_t> pick_ids_by_volume;
+    const bool filter_to_sliced_instances = !thumbnail_params.plate_object_instances.empty();
+    std::unordered_map<size_t, size_t> loaded_id_to_labeled_id;
+    std::unordered_map<size_t, size_t> labeled_ids;
+    for (const PlateObjectBitmapInstance& instance : thumbnail_params.plate_object_instances) {
+        labeled_ids.emplace(instance.labeled_id, instance.labeled_id);
+        if (instance.loaded_id > 0)
+            loaded_id_to_labeled_id.emplace(instance.loaded_id, instance.labeled_id);
+    }
+
+    auto resolve_sliced_labeled_id = [&](const GLVolume& volume, size_t& labeled_id) {
+        if (!filter_to_sliced_instances) {
+            labeled_id = volume.model_object_ID;
+            return true;
+        }
+
+        const GLVolume::CompositeID& composite_id = volume.composite_id;
+        for (const PlateObjectBitmapInstance& sliced_instance : thumbnail_params.plate_object_instances) {
+            if (sliced_instance.object_index == composite_id.object_id &&
+                sliced_instance.instance_index == composite_id.instance_id) {
+                labeled_id = sliced_instance.labeled_id;
+                return true;
+            }
+        }
+
+        if (composite_id.object_id >= 0 && composite_id.instance_id >= 0 &&
+            static_cast<size_t>(composite_id.object_id) < model_objects.size()) {
+            const ModelObject* model_object = model_objects[composite_id.object_id];
+            if (model_object != nullptr && static_cast<size_t>(composite_id.instance_id) < model_object->instances.size()) {
+                const ModelInstance* model_instance = model_object->instances[composite_id.instance_id];
+                if (model_instance != nullptr) {
+                    if (model_instance->loaded_id > 0) {
+                        auto loaded_it = loaded_id_to_labeled_id.find(model_instance->loaded_id);
+                        if (loaded_it != loaded_id_to_labeled_id.end()) {
+                            labeled_id = loaded_it->second;
+                            return true;
+                        }
+                    }
+
+                    const Transform3d gui_transformation = model_instance->get_transformation().get_matrix();
+                    for (const PlateObjectBitmapInstance& sliced_instance : thumbnail_params.plate_object_instances) {
+                        if (!sliced_instance.object_name.empty() && model_object->name != sliced_instance.object_name)
+                            continue;
+                        bool same_transformation = true;
+                        for (size_t row = 0; row < 4 && same_transformation; ++row) {
+                            for (size_t col = 0; col < 4; ++col) {
+                                if (std::abs(gui_transformation(row, col) - sliced_instance.transformation[row * 4 + col]) > 1e-6) {
+                                    same_transformation = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (same_transformation) {
+                            labeled_id = sliced_instance.labeled_id;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        auto labeled_it = labeled_ids.find(volume.model_object_ID);
+        if (labeled_it != labeled_ids.end()) {
+            labeled_id = labeled_it->second;
+            return true;
+        }
+        return false;
+    };
 
     for (GLVolume* vol : volumes.volumes) {
         if (!vol->is_modifier && !vol->is_wipe_tower && (!thumbnail_params.parts_only || vol->composite_id.volume_id >= 0)) {
-            if (is_visible(*vol)) {
+            const bool volume_is_visible = is_visible(*vol);
+            size_t sliced_labeled_id = 0;
+            const bool matched = volume_is_visible && resolve_sliced_labeled_id(*vol, sliced_labeled_id);
+            if (matched) {
                 visible_volumes.emplace_back(vol);
+                if (filter_to_sliced_instances)
+                    pick_ids_by_volume.emplace(vol, sliced_labeled_id);
             }
         }
     }
@@ -8306,7 +8400,8 @@ void GLCanvas3D::render_thumbnail_internal(ThumbnailData&            thumbnail_d
             // we reserve color = (0,0,0) for occluders (as the printbed)
             // so we shift volumes' id by 1 to get the proper color
             // BBS: remove the bed picking logic
-            unsigned int id = vol->model_object_ID;
+            auto pick_id_it = pick_ids_by_volume.find(vol);
+            unsigned int id = static_cast<unsigned int>(pick_id_it != pick_ids_by_volume.end() ? pick_id_it->second : vol->model_object_ID);
             // unsigned int id = 1 + volume.second.first;
             unsigned int r = (id & (0x000000FF << 0)) >> 0;
             unsigned int g = (id & (0x000000FF << 8)) >> 8;
@@ -8320,11 +8415,14 @@ void GLCanvas3D::render_thumbnail_internal(ThumbnailData&            thumbnail_d
             shader->set_uniform("uniform_color", curr_color);*/
 
             const bool is_active           = vol->is_active;
+            const bool is_picking          = vol->picking;
             vol->is_active                 = true;
+            vol->picking                   = true;
             const Transform3d model_matrix = vol->world_matrix();
             shader->set_uniform("view_model_matrix", view_matrix * model_matrix);
             shader->set_uniform("projection_matrix", projection_matrix);
             vol->simple_render(shader, model_objects, extruder_colors);
+            vol->picking   = is_picking;
             vol->is_active = is_active;
         }
 
@@ -8342,7 +8440,8 @@ void GLCanvas3D::render_thumbnail_internal(ThumbnailData&            thumbnail_d
 
         // Creality: add layer color
         Model& model = wxGetApp().plater()->model();
-        auto   info  = model.plates_custom_gcodes[thumbnail_params.plate_id];
+        auto info = thumbnail_params.plate_id >= 0 ? model.plates_custom_gcodes[thumbnail_params.plate_id]
+                                                  : decltype(model.plates_custom_gcodes)::mapped_type{};
         if (!info.gcodes.empty()) {
             const Slic3r::DynamicPrintConfig* config = &wxGetApp().preset_bundle->project_config;
             if (config->has("filament_colour")) {
@@ -9745,6 +9844,8 @@ void GLCanvas3D::_picking_pass()
             if (0 <= hit.raycaster_id && hit.raycaster_id < (int) m_volumes.volumes.size()) {
                 const GLVolume* volume = m_volumes.volumes[hit.raycaster_id];
                 if (volume->is_active && !volume->disabled && (volume->composite_id.volume_id >= 0 || m_render_sla_auxiliaries)) {
+                    // Use the surface selected by the ray, including a transparent tower.
+                    m_mouse.scene_position = hit.position.cast<double>();
                     // do not add the volume id if any gizmo is active and CTRL is pressed
                     if (m_gizmos.get_current_type() == GLGizmosManager::EType::Undefined || !wxGetKeyState(WXK_CONTROL))
                         m_hover_volume_idxs.emplace_back(hit.raycaster_id);
@@ -9786,6 +9887,8 @@ void GLCanvas3D::_picking_pass()
     _update_volumes_hover_state();
 
 #if ENABLE_RAYCAST_PICKING_DEBUG
+    if (!ImGui::GetCurrentContext()->WithinFrameScope)
+        return;
     ImGuiWrapper& imgui = *wxGetApp().imgui();
     imgui.begin(std::string("Hit result"), ImGuiWindowFlags_AlwaysAutoResize);
     std::string object_type = "None";
@@ -11233,9 +11336,11 @@ void GLCanvas3D::_render_slice_control() const
 
 void GLCanvas3D::_render_gcode(int canvas_width, int canvas_height)
 {
+    // Shells remain visible after the plate is invalidated. Only toolpaths and
+    // slider updates require a successfully loaded G-code result.
+    m_gcode_viewer.render(canvas_width, canvas_height);
     if (!m_gcode_viewer.get_loaded())
         return;
-    m_gcode_viewer.render(canvas_width, canvas_height);
     IMSlider* layers_slider = m_gcode_viewer.get_layers_slider();
     IMSlider* moves_slider  = m_gcode_viewer.get_moves_slider();
 
@@ -13614,11 +13719,15 @@ void GLCanvas3D::_set_warning_notification_if_needed(EWarning warning)
     } else {
         if (wxGetApp().is_editor()) {
             if (current_printer_technology() != ptSLA) {
-                unsigned int max_z_layer = m_gcode_viewer.get_layers_z_range().back();
-                if (warning == EWarning::ToolHeightOutside) // check if max z_layer height exceed max print height
-                    show = m_gcode_viewer.has_data() &&
-                           ((m_gcode_viewer.get_layers_zs()[max_z_layer] - m_gcode_viewer.get_max_print_height() >= 1e-6) &&
-                            m_gcode_viewer.get_max_print_height() >= 1e-6 && !wxGetApp().preset_bundle->machine_is_belt());
+                if (warning == EWarning::ToolHeightOutside) { // check if max z_layer height exceeds max print height
+                    if (m_gcode_viewer.has_data()) {
+                        const auto layers_z = m_gcode_viewer.get_layers_zs();
+                        const auto range = clamp_preview_layer_range(m_gcode_viewer.get_layers_z_range(), layers_z.size());
+                        const double max_print_height = m_gcode_viewer.get_max_print_height();
+                        show = range && layers_z[range->back()] - max_print_height >= 1e-6 &&
+                               max_print_height >= 1e-6 && !wxGetApp().preset_bundle->machine_is_belt();
+                    }
+                }
                 else if (warning == EWarning::ToolpathOutside) { // check if max x,y coords exceed bed area
                     const bool has_data            = m_gcode_viewer.has_data();
                     const bool outside_by_fallback = has_data &&
@@ -14697,7 +14806,7 @@ ModelInstance* get_model_instance(const GLVolume& gl_volume, const ModelObjectPt
     if (gl_volume.instance_idx() < 0)
         return nullptr;
     ModelObject* object = get_model_object(gl_volume, objects);
-    return get_model_instance(gl_volume, *object);
+    return object ? get_model_instance(gl_volume, *object) : nullptr;
 }
 
 ModelInstance* get_model_instance(const GLVolume& gl_volume, const ModelObject& object)

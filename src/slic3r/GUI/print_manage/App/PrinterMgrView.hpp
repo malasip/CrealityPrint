@@ -80,6 +80,7 @@ namespace Slic3r {
             void on_switch_to_device_page();
             void forward_init_device_cmd_to_printer_list();
             void request_refresh_all_device();
+            void set_send_page_cloud_device(const std::string& address);
             int load_machine_preset_data();
             int getFileListFromLanDevice(const std::string strIp);
             int deleteFileListFromLanDevice(const std::string strIp, const std::string strName);
@@ -101,6 +102,7 @@ namespace Slic3r {
             bool get_finish_upload_device_state() const { return m_finish_upload_device_state; }
             void initMqtt();
             void setMqttDeviceDN(std::string dn);
+            void clearMqttTarget();
             void destoryMqtt();
             void processMqttMessage(std::string topic,std::string playload);
             void update_current_cxy_device_filament(const std::string& mac);
@@ -138,6 +140,7 @@ namespace Slic3r {
                 std::string path;
             };
             void down_file(std::string url, std::string name, std::string path_type);
+            void startDeviceLogDownload(const nlohmann::json& request);
             void down_files(const std::string& address, bool secureConnection, const std::vector<DownloadItem>& download_items, std::string savePath, std::string path_type);
             void scan_device(const std::string& request_id = {});
             void correct_device();

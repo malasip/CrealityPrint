@@ -1,22 +1,27 @@
-﻿#include "BoundingBox.hpp"
+#include "BoundingBox.hpp"
 #include "RetractConfigTrace.hpp"
 #include "Config.hpp"
+#include "Flow.hpp"
 #include "Polygon.hpp"
 #include "PrintConfig.hpp"
 #include "libslic3r.h"
 #include "I18N.hpp"
 #include "GCode.hpp"
+#include "FDM/WipeTowerTiming.hpp"
 #include "Exception.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ZaaPathGeometry.hpp"
 #include "FDM/NoWipeTowerMaterialChange.hpp"
+#include "AABBTreeLines.hpp"
 #include "Fill/NoWipeTowerFlushIntoSkeleton.hpp"
+#include "Fill/NoWipeTowerSkinLoop.hpp"
 #include "EdgeGrid.hpp"
 #include "Geometry/ConvexHull.hpp"
 #include "GCode/PrintExtents.hpp"
 #include "GCode/Thumbnails.hpp"
 #include "GCode/WipeTower.hpp"
 #include "MixedFilament.hpp"
+#include "MixedSublayer.hpp"
 #include "libslic3r/FDM/MachineVender.hpp"
 #include "libslic3r/ModelInstance.hpp"
 #include "libslic3r/ModelVolume.hpp"
@@ -40,6 +45,8 @@
 #include <cstdlib>
 #include <chrono>
 #include <iostream>
+#include <sstream>
+#include <locale>
 #include <set>
 #include <math.h>
 #include <stdlib.h>
@@ -124,6 +131,49 @@ namespace Slic3r {
 #define L(s) (s)
 #define _(s) Slic3r::I18N::translate(s)
 
+// Only generator-owned tower blocks are replaced. Custom scripts are expanded
+// whole, with one shared boolean; no firmware-command or coordinate matching.
+struct TimeFlushToolchange {
+    PlaceholderParser parser;
+    DynamicConfig inputs, outputs;
+    PlaceholderParser::ContextData context;
+    std::string change_template, prefix, suffix;
+    unsigned int next_tool = 0;
+    double expected_e = 0.;
+    bool model_entry = false;
+    double preparation_retract = 0., preparation_e = 0.;
+};
+
+class TimeFlushToolchanges {
+public:
+    size_t add(std::shared_ptr<const TimeFlushToolchange> event) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_events.push_back(std::move(event));
+        return m_events.size() - 1;
+    }
+    std::shared_ptr<const TimeFlushToolchange> take(size_t id) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (id >= m_events.size() || !m_events[id])
+            throw Slic3r::RuntimeError("Invalid timed tower toolchange.\n");
+        return std::move(m_events[id]);
+    }
+private:
+    std::mutex m_mutex;
+    std::vector<std::shared_ptr<const TimeFlushToolchange>> m_events;
+};
+
+static Vec2d time_flush_tower_resume_position(const std::string& generated)
+{
+    // Read the generator's final approach before custom scripts are substituted.
+    // The initial tower position may differ when a start offset is configured.
+    const size_t end = generated.find("[time_flush_toolchange_end_gcode]");
+    if (end == std::string::npos)
+        throw Slic3r::RuntimeError("Missing timed tower toolchange boundary.\n");
+    Vec3f position = Vec3f::Zero();
+    GCodeProcessor::get_last_position_from_gcode(generated.substr(0, end), position);
+    return position.head<2>().cast<double>();
+}
+
 static const float g_min_purge_volume = 100.f;
 static const float g_purge_volume_one_time = 135.f;
 static const int g_max_flush_count = 5;
@@ -151,7 +201,8 @@ static std::string analytics_role_key(ExtrusionRole role)
         case erExternalPerimeter:        return "outer_wall";
         case erOverhangPerimeter:        return "overhang_wall";
         case erInternalInfill:           return "sparse_infill";
-        case erSolidInfill:              return "internal_solid_infill";
+        case erSolidInfill:
+        case erFloatingVerticalShell:    return "internal_solid_infill";
         case erTopSolidInfill:           return "top_surface";
         case erBottomSurface:            return "bottom_surface";
         case erIroning:                  return "ironing";
@@ -278,7 +329,8 @@ static nlohmann::json build_role_time_json(
     using json = nlohmann::json;
     std::map<ExtrusionRole, double> role_time_map;
     for (const auto& item : role_items)
-        role_time_map[item.first] += std::max(0.0, static_cast<double>(item.second));
+        role_time_map[item.first == erFloatingVerticalShell ? erSolidInfill : item.first] +=
+            std::max(0.0, static_cast<double>(item.second));
     if (custom_adjust_s > 0.0)
         role_time_map[erCustom] = std::max(0.0, role_time_map[erCustom] - custom_adjust_s);
 
@@ -1228,6 +1280,25 @@ static std::string serialize_string_values(const std::string &key, const std::ve
     return temp_config.opt_serialize(key);
 }
 
+// Strip alpha from every colour stop while preserving slots and their separators.
+static std::vector<std::string> gcode_rgb_colours(std::vector<std::string> colours)
+{
+    for (std::string &colour : colours) {
+        size_t start = colour.find_first_not_of(" \t\r\n");
+        while (start != std::string::npos) {
+            size_t end = colour.find_first_of(" \t\r\n", start);
+            if (end == std::string::npos)
+                end = colour.size();
+            if (end - start == 9 && colour[start] == '#') {
+                colour.erase(start + 7, 2);
+                end -= 2;
+            }
+            start = colour.find_first_not_of(" \t\r\n", end);
+        }
+    }
+    return colours;
+}
+
 static bool find_config_block_start_from_tail(std::istream &input, std::streamoff &offset)
 {
     static const std::string marker = "; CONFIG_BLOCK_START";
@@ -1341,7 +1412,7 @@ static void sync_default_filament_metadata_with_rendered_tools(
 
     std::vector<std::pair<std::string, std::string>> replacements;
     if (!render_aligned_colours.empty())
-        replacements.emplace_back("default_filament_colour", serialize_string_values("default_filament_colour", render_aligned_colours));
+        replacements.emplace_back("default_filament_colour", serialize_string_values("default_filament_colour", gcode_rgb_colours(render_aligned_colours)));
     if (!render_aligned_types.empty())
         replacements.emplace_back("default_filament_type", serialize_string_values("default_filament_type", render_aligned_types));
 
@@ -1546,12 +1617,17 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         if (! (has_idle_temp || has_standby_delta))
             return std::string();
 
-        std::string gcode = gcodegen.writer().set_temperature(this->_get_temp(gcodegen), true, extruder_id);
-        const bool is_creality_k3 = creality::is_creality_k3_printer_from_string(gcodegen.config().printer_model.value);
-        if (is_creality_k3 && gcode.rfind("M109 ", 0) == 0 &&
-            gcode.find("set nozzle temperature and wait for it to be reached") != std::string::npos)
-            gcode.insert(gcode.begin(), ';');
-        return gcode;
+        // K3 waits at the tower/no-tower completion point instead of here.
+        if (!gcodegen.config().wait_for_temperature_after_toolchange.value ||
+            creality::is_creality_k3_printer_from_string(gcodegen.config().printer_model.value))
+            return std::string();
+
+        return this->temperature_wait(gcodegen);
+    }
+
+    std::string OozePrevention::temperature_wait(const GCode& gcodegen) const
+    {
+        return gcodegen.writer().set_temperature(this->_get_temp(gcodegen), true, gcodegen.writer().extruder()->id());
     }
 
     int OozePrevention::_get_temp(const GCode& gcodegen) const
@@ -1902,9 +1978,11 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         // add for CFS
         bool hasToolChange = (tcr.initial_tool != tcr.new_tool) ? true : false;
 
-        std::string gcode;
+        gcodegen.m_pending_low_tower_z_restore = false;
+        // Drain any previous tower wait before another tower/toolchange sequence.
+        std::string gcode = gcodegen.take_pending_temperature_wait_after_tower();
 #if ORCA_CHECK_GCODE_PLACEHOLDERS
-        gcode = "\n;creality tool change start ########################################\n";
+        gcode += "\n;creality tool change start ########################################\n";
 #endif
 
         // Toolchangeresult.gcode assumes the wipe tower corner is at the origin (except for priming lines)
@@ -1922,6 +2000,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         Vec2f start_pos             = tcr.start_pos;
         Vec2f end_pos               = tcr.end_pos;
         Vec2f m_wipe_max_pos        = transform_wt_pt(Vec2f(tcr.m_wipe_max_x, tcr.m_wipe_max_y));
+        std::vector<std::pair<Vec2f, Vec2f>> outer_wall_wipe_segments;
+        for (const auto& segment : tcr.outer_wall_wipe_segments)
+            outer_wall_wipe_segments.emplace_back(transform_wt_pt(segment.first), transform_wt_pt(segment.second));
 
         Vec2f tool_change_start_pos = start_pos;
         if (tcr.is_tool_change)
@@ -1946,6 +2027,84 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                                                                                 wipe_path_before_change_tool, block_type,
                                                                                 wipe_tower_rotation, z);
 
+        // This lift starts at the current model position, not in wipe-tower local coordinates.
+        // Expand it after the wipe-tower transform so the arc is not translated or rotated again.
+        constexpr const char* adaptive_zhop_marker = "adaptive_zhop_up_for_firmware";
+        const size_t adaptive_zhop_pos = tcr_rotated_gcode.find(adaptive_zhop_marker);
+        if (adaptive_zhop_pos != std::string::npos) {
+            const size_t line_end = tcr_rotated_gcode.find('\n', adaptive_zhop_pos);
+            const size_t line_length = line_end == std::string::npos ?
+                                           tcr_rotated_gcode.size() - adaptive_zhop_pos :
+                                           line_end - adaptive_zhop_pos;
+            const std::string marker_line = tcr_rotated_gcode.substr(adaptive_zhop_pos, line_length);
+
+            double relative_hop = 0.4;
+            const size_t z_pos = marker_line.find('Z');
+            if (z_pos != std::string::npos) {
+                const char* value_begin = marker_line.c_str() + z_pos + 1;
+                char* value_end = nullptr;
+                const double parsed_hop = std::strtod(value_begin, &value_end);
+                if (value_end != value_begin && std::isfinite(parsed_hop))
+                    relative_hop = parsed_hop;
+            }
+
+            const double target_z = tcr.print_z + relative_hop;
+            const Vec3d current_pos = gcodegen.writer().get_position_on_plate();
+
+            double min_x = 0.;
+            double min_y = 0.;
+            double max_x = 260.;
+            double max_y = 260.;
+            const auto& printable_area = gcodegen.config().printable_area.values;
+            if (printable_area.size() >= 3) {
+                double candidate_min_x = std::numeric_limits<double>::max();
+                double candidate_min_y = std::numeric_limits<double>::max();
+                double candidate_max_x = std::numeric_limits<double>::lowest();
+                double candidate_max_y = std::numeric_limits<double>::lowest();
+                bool valid_printable_area = true;
+                for (const Vec2d& point : printable_area) {
+                    if (!std::isfinite(point.x()) || !std::isfinite(point.y())) {
+                        valid_printable_area = false;
+                        break;
+                    }
+                    candidate_min_x = std::min(candidate_min_x, point.x());
+                    candidate_min_y = std::min(candidate_min_y, point.y());
+                    candidate_max_x = std::max(candidate_max_x, point.x());
+                    candidate_max_y = std::max(candidate_max_y, point.y());
+                }
+                if (valid_printable_area && candidate_max_x - candidate_min_x >= 10. &&
+                    candidate_max_y - candidate_min_y >= 10.) {
+                    min_x = candidate_min_x;
+                    min_y = candidate_min_y;
+                    max_x = candidate_max_x;
+                    max_y = candidate_max_y;
+                }
+            }
+
+            constexpr double safety_margin = 5.;
+            const bool position_is_valid = std::isfinite(current_pos.x()) && std::isfinite(current_pos.y());
+            const bool can_spiral = position_is_valid && current_pos.x() - safety_margin >= min_x &&
+                                    current_pos.x() + safety_margin <= max_x &&
+                                    current_pos.y() - safety_margin >= min_y &&
+                                    current_pos.y() + safety_margin <= max_y;
+
+            const std::string target_z_str = Slic3r::float_to_string_decimal_point(target_z, 3);
+            std::string replacement;
+            if (can_spiral) {
+                replacement = "G17\nG2 Z" + target_z_str + " I0.86 J0.86 P1 F30000";
+            } else if (position_is_valid && current_pos.y() + safety_margin <= max_y) {
+                replacement = "G1 Y" + Slic3r::float_to_string_decimal_point(current_pos.y() + safety_margin, 3) +
+                              " Z" + target_z_str + " F30000";
+            } else if (position_is_valid && current_pos.y() - safety_margin >= min_y) {
+                replacement = "G1 Y" + Slic3r::float_to_string_decimal_point(current_pos.y() - safety_margin, 3) +
+                              " Z" + target_z_str + " F30000";
+            } else {
+                replacement = "G0 Z" + target_z_str + " F1200";
+            }
+
+            tcr_rotated_gcode.replace(adaptive_zhop_pos, line_length, replacement);
+        }
+
 
         ZHopType z_hope_type    = ZHopType(gcodegen.config().z_hop_types.get_at(gcodegen.writer().extruder()->id()));
         LiftType auto_lift_type = LiftType::NormalLift;
@@ -1967,7 +2126,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             auto_lift_type = LiftType::NormalLift;
         }
 
-        const bool is_time_lapse = !gcodegen.config().time_lapse_gcode.value.empty() && gcodegen.config().enable_prime_tower &&
+        const bool is_time_lapse = !gcodegen.config().time_lapse_gcode.value.empty() &&
+                                   (gcodegen.config().enable_prime_tower || m_timelapse_tower_only) &&
                                    m_tool_change_idx == 1 && gcodegen.config().timelapse_type != TimelapseType::tlClose;
         const bool go_directly_to_timelapse = is_time_lapse &&
                                               gcodegen.config().timelapse_type == TimelapseType::tlSmooth &&
@@ -1979,7 +2139,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
        if ((!wipe_path_before_change_tool.empty() || !hasToolChange) && !go_directly_to_timelapse)
        {
-           gcode += gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed, "Travel to a Wipe Tower");
+           const Vec3d time_flush_departure = gcodegen.writer().get_position_on_plate();
+           gcode += gcodegen.time_flush_tower_entry(gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed, "Travel to a Wipe Tower"), time_flush_departure,
+               !tcr.priming && tcr.initial_tool == tcr.new_tool && new_extruder_id >= 0);
 
            //????????/??????????? ??????????,???????
            if (!gcodegen.writer().is_object_start_str_empty() || block_type < 0)
@@ -2061,7 +2223,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
          }*/
 
         const bool needs_toolchange = gcodegen.writer().need_toolchange(new_extruder_id);
+        const bool has_previous_extruder = gcodegen.writer().extruder() != nullptr;
         const bool will_go_down     = !is_approx(z, current_z);
+        const bool use_in_tower_toolchange = gcodegen.config().prime_tower_toolchange_at_start.value && tcr.is_tool_change;
 
         {
             // FIXME: It would be better if the wipe tower set the force_travel flag for all toolchanges,
@@ -2103,7 +2267,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                          "\n";
 
                 if (!hasToolChange) {
-                    gcode += gcodegen.writer().travel_to_xy((start_pos + plate_origin_2d).cast<double>());
+                    const Vec3d time_flush_departure = gcodegen.writer().get_position_on_plate();
+                    gcode += gcodegen.time_flush_tower_entry(gcodegen.writer().travel_to_xy((start_pos + plate_origin_2d).cast<double>()), time_flush_departure,
+                        !tcr.priming && tcr.initial_tool == tcr.new_tool && new_extruder_id >= 0);
                     gcode += gcodegen.unretract();
                 }
             }
@@ -2159,7 +2325,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         std::string toolchange_gcode_str;
         std::string deretraction_str;
         const float wipe_tower_tail_flush_length = tcr.wipe_tower_inner_wall_box_valid ?
-                                                        wipe_tower_serpentine_filament_length(tcr.gcode) : 0.f;
+                                                        std::max(0.f, wipe_tower_serpentine_filament_length(tcr.gcode) -
+                                                            (tcr.idle_purge_volume + tcr.purge_row_completion_volume) / float(M_PI * 0.25 *
+                                                            std::pow(gcodegen.config().filament_diameter.get_at(new_extruder_id), 2))) : 0.f;
         float       purge_volume = tcr.purge_volume < EPSILON ? 0 :
                                        (wipe_tower_tail_flush_length > EPSILON ? tcr.purge_volume :
                                                                                 std::max(tcr.purge_volume, g_min_purge_volume));
@@ -2179,17 +2347,17 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                     gcodegen.set_tower_pos((_pos));
                 }
                 //toolchange_gcode_str += gcodegen.set_extruder(new_extruder_id, z); // TODO: toolchange_z vs print_z
-                toolchange_gcode_str += gcodegen.set_extruder_new(new_extruder_id, z, purge_volume, (start_pos + plate_origin_2d)[0],
-                                                                  (start_pos + plate_origin_2d)[1], m_wipe_max_pos[0],
-                                                                  m_wipe_max_pos[1], false, true, filament_change_topology, wipe_tower_tail_flush_length); // TODO: toolchange_z vs print_z
+                toolchange_gcode_str += gcodegen.set_extruder_new(new_extruder_id, z, purge_volume, start_pos[0],
+                                                                  start_pos[1], m_wipe_max_pos[0],
+                                                                  m_wipe_max_pos[1], tool_change_start_pos, false, true, filament_change_topology, wipe_tower_tail_flush_length, outer_wall_wipe_segments); // TODO: toolchange_z vs print_z
             }
             else
             {
                 //toolchange_gcode_str = gcodegen.set_extruder(new_extruder_id, tcr.print_z); // TODO: toolchange_z vs print_z
                 toolchange_gcode_str = gcodegen.set_extruder_new(new_extruder_id, tcr.print_z, purge_volume,
-                                                                 (start_pos + plate_origin_2d)[0], (start_pos + plate_origin_2d)[1],
+                                                                 start_pos[0], start_pos[1],
                                                                  m_wipe_max_pos[0],
-                                                                 m_wipe_max_pos[1], false, true, filament_change_topology, wipe_tower_tail_flush_length); // TODO: toolchange_z vs print_z
+                                                                 m_wipe_max_pos[1], tool_change_start_pos, false, true, filament_change_topology, wipe_tower_tail_flush_length, outer_wall_wipe_segments); // TODO: toolchange_z vs print_z
             }
 
             skeleton_flush_wipe_wall_printed = prepared_skeleton_flush_wipe_wall && !gcodegen.m_pending_skeleton_flush_wipe_wall_box_valid && !gcodegen.m_pending_skeleton_flush_gcode_generator;
@@ -2241,7 +2409,7 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
         std::string around_wipe_tower_str;
         // move to start_pos for wiping after toolchange
-        {
+        if (!use_in_tower_toolchange) {
         const bool auto_travel_acceleration_was_suppressed = gcodegen.writer().auto_travel_acceleration_suppressed();
         gcodegen.writer().set_auto_travel_acceleration_suppressed(true);
         if (!gcodegen.m_config.prime_tower_skip_points.value) {
@@ -2310,7 +2478,7 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             }
             // else
             {
-                if (!gcodegen.config().wipe_tower_no_sparse_layers) {
+                if (!use_in_tower_toolchange && !gcodegen.config().wipe_tower_no_sparse_layers) {
                     toolchange_gcode_str += gcodegen.writer().retract();
                     toolchange_gcode_str += gcodegen.writer().travel_to_z(z, "Travel down to the last wipe tower layer.");
                     toolchange_gcode_str += gcodegen.writer().unretract();
@@ -2323,6 +2491,22 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
         DynamicConfig config;
         config.set_key_value("change_filament_gcode", new ConfigOptionString(toolchange_gcode_str));
+        // Match GCodeWriter::travel_to_xy(): exported moves use plate-local
+        // coordinates, not the multi-plate scene coordinates returned here.
+        const Vec2d time_flush_target = gcodegen.point_to_gcode(wipe_tower_point_to_object_point(
+            gcodegen, tool_change_start_pos + plate_origin_2d)) -
+            gcodegen.writer().get_xy_offset().cast<double>();
+        const std::string time_flush_marker = !tcr.priming && hasToolChange && needs_toolchange ?
+            gcodegen.time_flush_tower_marker(time_flush_target) : std::string();
+        const bool timed_toolchange = !time_flush_marker.empty() && gcodegen.m_last_time_flush_toolchange >= 0;
+        const Vec2d time_flush_entry = timed_toolchange ? time_flush_tower_resume_position(tcr_rotated_gcode) : time_flush_target;
+        config.set_key_value("time_flush_tower_gcode", new ConfigOptionString(timed_toolchange ? std::string() : time_flush_marker));
+        config.set_key_value("time_flush_toolchange_gcode", new ConfigOptionString(timed_toolchange ?
+            ";TIME_FLUSH_TOOLCHANGE: " + std::to_string(gcodegen.m_last_time_flush_toolchange) + " " +
+            float_to_string_decimal_point(time_flush_entry.x()) + " " + float_to_string_decimal_point(time_flush_entry.y()) + " " +
+            float_to_string_decimal_point(z) + "\n" : std::string()));
+        config.set_key_value("time_flush_toolchange_end_gcode", new ConfigOptionString(timed_toolchange ?
+            ";TIME_FLUSH_TOOLCHANGE_END\n" : std::string()));
         config.set_key_value("move_around_wipe_tower", new ConfigOptionString(around_wipe_tower_str));
         config.set_key_value("deretraction_from_wipe_tower_generator", new ConfigOptionString(deretraction_str));
 
@@ -2376,8 +2560,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         config.set_key_value("new_retract_length_toolchange", new ConfigOptionFloat(new_retract_length_toolchange));
         config.set_key_value("old_filament_temp", new ConfigOptionInt(old_filament_temp));
         config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
-        config.set_key_value("x_after_toolchange", new ConfigOptionFloat(start_pos(0)));
-        config.set_key_value("y_after_toolchange", new ConfigOptionFloat(start_pos(1)));
+        config.set_key_value("x_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(0)));
+        config.set_key_value("y_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(1)));
         config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
         config.set_key_value("first_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
         config.set_key_value("second_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
@@ -2436,6 +2620,20 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
         gcodegen.writer().set_auto_travel_acceleration_suppressed(auto_travel_acceleration_was_suppressed);
 
+        // Tower Z moves are emitted outside the writer. Reconcile the actual endpoint
+        // before the next lift, otherwise the custom toolchange hop is counted again.
+        double emitted_z;
+        if (GCodeProcessor::get_last_z_from_gcode(gcode, emitted_z)) {
+            Vec3d position = gcodegen.writer().get_position();
+            position.z() = emitted_z;
+            gcodegen.writer().set_position(position);
+            gcodegen.writer().sync_lifted_to_nominal_z(gcodegen.m_nominal_z);
+            gcodegen.m_pending_low_tower_z_restore =
+                gcodegen.config().wipe_tower_no_sparse_layers && !tcr.priming &&
+                GCodeFormatter::quantize_xyzf(emitted_z) <
+                    GCodeFormatter::quantize_xyzf(gcodegen.m_nominal_z);
+        }
+
         // current_z = gcodegen.writer().get_position().z();
         if (!gcodegen.config().wipe_tower_no_sparse_layers && !is_approx(z, current_z)) {
             gcode += gcodegen.writer().retract();
@@ -2457,6 +2655,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 #if ORCA_CHECK_GCODE_PLACEHOLDERS
         gcode += ";creality tool change end ########################################\n\n";
 #endif
+        // Defer this toolchange wait until the departure retract/wipe is complete.
+        if (new_extruder_id >= 0 && needs_toolchange && has_previous_extruder)
+            gcodegen.m_pending_temperature_wait_after_tower = gcodegen.wait_for_temperature_before_model();
         return gcode;
 
 
@@ -2497,8 +2698,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             return out;
         };
 
-        Vec2f start_pos = transform_wt_pt(tcr.start_pos);
-        Vec2f end_pos   = transform_wt_pt(tcr.end_pos);
+        Vec2f start_pos             = transform_wt_pt(tcr.start_pos);
+        Vec2f end_pos               = transform_wt_pt(tcr.end_pos);
+        Vec2f tool_change_start_pos = transform_wt_pt(tcr.is_tool_change ? tcr.tool_change_start_pos : tcr.start_pos);
 
         Vec2f m_wipe_max_pos = transform_wt_pt(Vec2f(tcr.m_wipe_max_x, tcr.m_wipe_max_y));
 
@@ -2568,8 +2770,10 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
                 } else {
                     gcodegen.m_avoid_crossing_perimeters.use_external_mp_once();
-                    gcode += gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed,
-                                                "Travel to a Wipe Tower");
+                    const Vec3d time_flush_departure = gcodegen.writer().get_position_on_plate();
+                    gcode += gcodegen.time_flush_tower_entry(gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed,
+                                                "Travel to a Wipe Tower"), time_flush_departure,
+                                                !tcr.priming && tcr.initial_tool == tcr.new_tool && new_extruder_id >= 0);
                     gcode += gcodegen.unretract();
                 }
 
@@ -2589,7 +2793,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                             "\n";
 
                 if (!hasToolChange) {
-                    gcode += gcodegen.writer().travel_to_xy((start_pos + plate_origin_2d).cast<double>());
+                    const Vec3d time_flush_departure = gcodegen.writer().get_position_on_plate();
+                    gcode += gcodegen.time_flush_tower_entry(gcodegen.writer().travel_to_xy((start_pos + plate_origin_2d).cast<double>()), time_flush_departure,
+                        !tcr.priming && tcr.initial_tool == tcr.new_tool && new_extruder_id >= 0);
                     gcode += gcodegen.unretract();
                 }
             }
@@ -2645,7 +2851,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         std::string toolchange_gcode_str;
         std::string deretraction_str;
         const float wipe_tower_tail_flush_length = tcr.wipe_tower_inner_wall_box_valid ?
-                                                        wipe_tower_serpentine_filament_length(tcr.gcode) : 0.f;
+                                                        std::max(0.f, wipe_tower_serpentine_filament_length(tcr.gcode) -
+                                                            (tcr.idle_purge_volume + tcr.purge_row_completion_volume) / float(M_PI * 0.25 *
+                                                            std::pow(gcodegen.config().filament_diameter.get_at(new_extruder_id), 2))) : 0.f;
         float       purge_volume = tcr.purge_volume < EPSILON ? 0 :
                                        (wipe_tower_tail_flush_length > EPSILON ? tcr.purge_volume :
                                                                                 std::max(tcr.purge_volume, g_min_purge_volume));
@@ -2660,14 +2868,14 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                     Vec2d _pos(m_wipe_tower_pos.x(), m_wipe_tower_pos.y());
                     gcodegen.set_tower_pos((_pos));
                 }
-                toolchange_gcode_str += gcodegen.set_extruder_new(new_extruder_id, z, purge_volume, (start_pos + plate_origin_2d)[0],
-                                                                    (start_pos + plate_origin_2d)[1], m_wipe_max_pos[0],
-                                                                    m_wipe_max_pos[1], false, true, nullptr, wipe_tower_tail_flush_length); // TODO: toolchange_z vs print_z
+                toolchange_gcode_str += gcodegen.set_extruder_new(new_extruder_id, z, purge_volume, start_pos[0],
+                                                                    start_pos[1], m_wipe_max_pos[0],
+                                                                    m_wipe_max_pos[1], tool_change_start_pos, false, true, nullptr, wipe_tower_tail_flush_length); // TODO: toolchange_z vs print_z
             } else {
                 toolchange_gcode_str = gcodegen.set_extruder_new(new_extruder_id, tcr.print_z, purge_volume,
-                                                                    (start_pos + plate_origin_2d)[0], (start_pos + plate_origin_2d)[1],
+                                                                    start_pos[0], start_pos[1],
                                                                     m_wipe_max_pos[0],
-                                                                    m_wipe_max_pos[1], false, true, nullptr, wipe_tower_tail_flush_length); // TODO: toolchange_z vs print_z
+                                                                    m_wipe_max_pos[1], tool_change_start_pos, false, true, nullptr, wipe_tower_tail_flush_length); // TODO: toolchange_z vs print_z
             }
             skeleton_flush_wipe_wall_printed = prepared_skeleton_flush_wipe_wall && !gcodegen.m_pending_skeleton_flush_wipe_wall_box_valid && !gcodegen.m_pending_skeleton_flush_gcode_generator;
             gcodegen.m_pending_skeleton_flush_wipe_wall_box_valid = false;
@@ -2703,6 +2911,22 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
         DynamicConfig config;
         config.set_key_value("change_filament_gcode", new ConfigOptionString(toolchange_gcode_str));
+        // Match GCodeWriter::travel_to_xy(): exported moves use plate-local
+        // coordinates, not the multi-plate scene coordinates returned here.
+        const Vec2d time_flush_target = gcodegen.point_to_gcode(wipe_tower_point_to_object_point(
+            gcodegen, tool_change_start_pos + plate_origin_2d)) -
+            gcodegen.writer().get_xy_offset().cast<double>();
+        const std::string time_flush_marker = !tcr.priming && hasToolChange && needs_toolchange ?
+            gcodegen.time_flush_tower_marker(time_flush_target) : std::string();
+        const bool timed_toolchange = !time_flush_marker.empty() && gcodegen.m_last_time_flush_toolchange >= 0;
+        const Vec2d time_flush_entry = timed_toolchange ? time_flush_tower_resume_position(tcr_rotated_gcode) : time_flush_target;
+        config.set_key_value("time_flush_tower_gcode", new ConfigOptionString(timed_toolchange ? std::string() : time_flush_marker));
+        config.set_key_value("time_flush_toolchange_gcode", new ConfigOptionString(timed_toolchange ?
+            ";TIME_FLUSH_TOOLCHANGE: " + std::to_string(gcodegen.m_last_time_flush_toolchange) + " " +
+            float_to_string_decimal_point(time_flush_entry.x()) + " " + float_to_string_decimal_point(time_flush_entry.y()) + " " +
+            float_to_string_decimal_point(z) + "\n" : std::string()));
+        config.set_key_value("time_flush_toolchange_end_gcode", new ConfigOptionString(timed_toolchange ?
+            ";TIME_FLUSH_TOOLCHANGE_END\n" : std::string()));
         config.set_key_value("deretraction_from_wipe_tower_generator", new ConfigOptionString(deretraction_str));
 
         int previous_extruder_id = gcodegen.writer().extruder() ? (int) gcodegen.writer().extruder()->id() : -1;
@@ -2755,8 +2979,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         config.set_key_value("new_retract_length_toolchange", new ConfigOptionFloat(new_retract_length_toolchange));
         config.set_key_value("old_filament_temp", new ConfigOptionInt(old_filament_temp));
         config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
-        config.set_key_value("x_after_toolchange", new ConfigOptionFloat(start_pos(0)));
-        config.set_key_value("y_after_toolchange", new ConfigOptionFloat(start_pos(1)));
+        config.set_key_value("x_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(0)));
+        config.set_key_value("y_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(1)));
         config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
         config.set_key_value("first_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
         config.set_key_value("second_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
@@ -2768,8 +2992,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         config.set_key_value("travel_point_2_y", new ConfigOptionFloat(float(travel_point_2.y())));
         config.set_key_value("travel_point_3_x", new ConfigOptionFloat(float(travel_point_3.x())));
         config.set_key_value("travel_point_3_y", new ConfigOptionFloat(float(travel_point_3.y())));
-        config.set_key_value("wipe_tower_start_position_x", new ConfigOptionFloat(float((start_pos + plate_origin_2d)[0])));
-        config.set_key_value("wipe_tower_start_position_y", new ConfigOptionFloat(float((start_pos + plate_origin_2d)[1])));
+        config.set_key_value("wipe_tower_start_position_x", new ConfigOptionFloat(start_pos(0)));
+        config.set_key_value("wipe_tower_start_position_y", new ConfigOptionFloat(start_pos(1)));
         // config.set_key_value("wipe_tower_random_num", new ConfigOptionFloat(float((start_pos + plate_origin_2d)[1])));
         int   flush_count = std::min(g_max_flush_count, (int) std::round(purge_volume / g_purge_volume_one_time));
         float flush_unit  = flush_count > 0 ? purge_length / flush_count : 0.f;
@@ -2849,11 +3073,13 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             return out;
         };
 
-        Vec2f start_pos = tcr.start_pos;
-        Vec2f end_pos   = tcr.end_pos;
+        Vec2f start_pos             = tcr.start_pos;
+        Vec2f end_pos               = tcr.end_pos;
+        Vec2f tool_change_start_pos = tcr.is_tool_change ? tcr.tool_change_start_pos : tcr.start_pos;
         if (!tcr.priming) {
-            start_pos = transform_wt_pt(start_pos);
-            end_pos   = transform_wt_pt(end_pos);
+            start_pos             = transform_wt_pt(start_pos);
+            end_pos               = transform_wt_pt(end_pos);
+            tool_change_start_pos = transform_wt_pt(tool_change_start_pos);
         }
 
         Vec2f wipe_tower_offset   = tcr.priming ? Vec2f::Zero() : m_wipe_tower_pos;
@@ -2871,8 +3097,10 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             // Move over the wipe tower.
             gcode += gcodegen.retract();
             gcodegen.m_avoid_crossing_perimeters.use_external_mp_once();
-            gcode += gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed,
-                                        "Travel to a Wipe Tower");
+            const Vec3d time_flush_departure = gcodegen.writer().get_position_on_plate();
+            gcode += gcodegen.time_flush_tower_entry(gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed,
+                                        "Travel to a Wipe Tower"), time_flush_departure,
+                                        !tcr.priming && tcr.initial_tool == tcr.new_tool && new_extruder_id >= 0);
             gcode += gcodegen.unretract();
         }
 
@@ -2971,8 +3199,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                 config.set_key_value("new_retract_length_toolchange", new ConfigOptionFloat(new_retract_length_toolchange));
                 config.set_key_value("old_filament_temp", new ConfigOptionInt(old_filament_temp));
                 config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
-                config.set_key_value("x_after_toolchange", new ConfigOptionFloat(start_pos(0)));
-                config.set_key_value("y_after_toolchange", new ConfigOptionFloat(start_pos(1)));
+                config.set_key_value("x_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(0)));
+                config.set_key_value("y_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(1)));
                 config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
                 config.set_key_value("first_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
                 config.set_key_value("second_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
@@ -3036,8 +3264,10 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         }
 
         std::string toolchange_command;
-        if (tcr.priming || (new_extruder_id >= 0 && gcodegen.writer().need_toolchange(new_extruder_id)))
+        if (tcr.priming || (new_extruder_id >= 0 && gcodegen.writer().need_toolchange(new_extruder_id))) {
+            gcodegen.reset_infill_start_speed(new_extruder_id);
             toolchange_command = gcodegen.writer().toolchange(new_extruder_id);
+        }
         if (!custom_gcode_changes_tool(toolchange_gcode_str, gcodegen.writer().toolchange_prefix(), new_extruder_id))
             toolchange_gcode_str += toolchange_command;
         else {
@@ -3134,11 +3364,13 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             return out;
         };
 
-        Vec2f start_pos = tcr.start_pos;
-        Vec2f end_pos   = tcr.end_pos;
+        Vec2f start_pos             = tcr.start_pos;
+        Vec2f end_pos               = tcr.end_pos;
+        Vec2f tool_change_start_pos = tcr.is_tool_change ? tcr.tool_change_start_pos : tcr.start_pos;
         if (!tcr.priming) {
-            start_pos = transform_wt_pt(start_pos);
-            end_pos   = transform_wt_pt(end_pos);
+            start_pos             = transform_wt_pt(start_pos);
+            end_pos               = transform_wt_pt(end_pos);
+            tool_change_start_pos = transform_wt_pt(tool_change_start_pos);
         }
 
         Vec2f wipe_tower_offset   = tcr.priming ? Vec2f::Zero() : m_wipe_tower_pos;
@@ -3172,7 +3404,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             if (!is_creality_cfs() || !hasToolChange)
             {
                 gcodegen.m_avoid_crossing_perimeters.use_external_mp_once();
-                gcode += gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed, "Travel to a Wipe Tower");
+                const Vec3d time_flush_departure = gcodegen.writer().get_position_on_plate();
+                gcode += gcodegen.time_flush_tower_entry(gcodegen.travel_to(wipe_tower_point_to_object_point(gcodegen, start_pos + plate_origin_2d), erMixed, "Travel to a Wipe Tower"), time_flush_departure,
+                    !tcr.priming && tcr.initial_tool == tcr.new_tool && new_extruder_id >= 0);
                 gcode += gcodegen.unretract();
             } else {
                 // for cfs 'EXCLUDE_OBJECT_END'
@@ -3199,12 +3433,12 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             // add for CFS
             if (is_creality_cfs() && hasToolChange) {
                 toolchange_gcode_str = gcodegen.writer().retract();
-                toolchange_gcode_str += gcodegen.set_extruder(new_extruder_id, tcr.print_z); // TODO: toolchange_z vs print_z
+                toolchange_gcode_str += gcodegen.set_extruder(new_extruder_id, tcr.print_z, false, true, true, &tool_change_start_pos); // TODO: toolchange_z vs print_z
             } else {
 
                 Vec2d _pos(m_wipe_tower_pos.x(), m_wipe_tower_pos.y());
                 gcodegen.set_tower_pos((_pos));
-                toolchange_gcode_str = gcodegen.set_extruder(new_extruder_id, tcr.print_z); // TODO: toolchange_z vs print_z
+                toolchange_gcode_str = gcodegen.set_extruder(new_extruder_id, tcr.print_z, false, true, true, &tool_change_start_pos); // TODO: toolchange_z vs print_z
             }
             if (gcodegen.config().enable_prime_tower)
                 deretraction_str = gcodegen.unretract();
@@ -3273,8 +3507,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         config.set_key_value("new_retract_length_toolchange", new ConfigOptionFloat(new_retract_length_toolchange));
         config.set_key_value("old_filament_temp", new ConfigOptionInt(old_filament_temp));
         config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
-        config.set_key_value("x_after_toolchange", new ConfigOptionFloat(start_pos(0)));
-        config.set_key_value("y_after_toolchange", new ConfigOptionFloat(start_pos(1)));
+        config.set_key_value("x_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(0)));
+        config.set_key_value("y_after_toolchange", new ConfigOptionFloat(tool_change_start_pos(1)));
         config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
         config.set_key_value("first_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
         config.set_key_value("second_flush_volume", new ConfigOptionFloat(purge_length / 2.f));
@@ -3624,10 +3858,12 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                 delayed_repeat_unretract = ";unretract_at_wipe_tower_entry";
                 continue;
             }
-            if (!delayed_repeat_unretract.empty() && move_info.is_move && move_info.has_e && move_info.e > 0. &&
+            if (move_info.is_move && move_info.has_e && move_info.e > 0. &&
                 (move_info.has_xy || move_info.has_arc)) {
-                gcode_out += delayed_repeat_unretract + "\n";
-                delayed_repeat_unretract.clear();
+                if (!delayed_repeat_unretract.empty()) {
+                    gcode_out += delayed_repeat_unretract + "\n";
+                    delayed_repeat_unretract.clear();
+                }
                 defer_repeat_unretract = false;
             }
 
@@ -3699,6 +3935,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                     if (cur_gcode_start == "G2 " || cur_gcode_start == "G3 ") {
                         last_arc_end_pos = target_pos;
                     }
+                } else if (cur_gcode_start == "G1 ") {
+                    line = line_out.str();
                 }
             }
 
@@ -3956,6 +4194,7 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                         wipe_tower_z  = m_last_wipe_tower_print_z;
                         ignore_sparse = (m_tool_changes[m_layer_idx].size() == 1 &&
                                          m_tool_changes[m_layer_idx].front().initial_tool == m_tool_changes[m_layer_idx].front().new_tool &&
+                                         !m_tool_changes[m_layer_idx].front().extra_interlayer_wipe &&
                                          m_layer_idx != 0);
                         if (m_tool_change_idx == 0 && !ignore_sparse)
                             wipe_tower_z = m_last_wipe_tower_print_z + m_tool_changes[m_layer_idx].front().layer_height;
@@ -3981,6 +4220,7 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                         wipe_tower_z  = m_last_wipe_tower_print_z;
                         ignore_sparse = (m_tool_changes[m_layer_idx].size() == 1 &&
                                          m_tool_changes[m_layer_idx].front().initial_tool == m_tool_changes[m_layer_idx].front().new_tool &&
+                                         !m_tool_changes[m_layer_idx].front().extra_interlayer_wipe &&
                                          m_layer_idx != 0);
                         if (m_tool_change_idx == 0 && !ignore_sparse)
                         wipe_tower_z = m_last_wipe_tower_print_z + m_tool_changes[m_layer_idx].front().layer_height;
@@ -4000,7 +4240,8 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             if (gcodegen.config().wipe_tower_no_sparse_layers.value) {
                 wipe_tower_z  = m_last_wipe_tower_print_z;
                 ignore_sparse = (m_tool_changes[m_layer_idx].size() == 1 &&
-                                 m_tool_changes[m_layer_idx].front().initial_tool == m_tool_changes[m_layer_idx].front().new_tool);
+                                 m_tool_changes[m_layer_idx].front().initial_tool == m_tool_changes[m_layer_idx].front().new_tool &&
+                                 !m_tool_changes[m_layer_idx].front().extra_interlayer_wipe);
                 if (m_tool_change_idx == 0 && !ignore_sparse)
                     wipe_tower_z = m_last_wipe_tower_print_z + m_tool_changes[m_layer_idx].front().layer_height;
             }
@@ -4025,6 +4266,18 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         return gcode;
     }
 
+    std::string WipeTowerIntegration::timelapse_tower_layer(GCode &gcodegen)
+    {
+        assert(m_layer_idx >= 0);
+        if (m_layer_idx >= static_cast<int>(m_tool_changes.size()) ||
+            static_cast<size_t>(m_tool_change_idx) >= m_tool_changes[m_layer_idx].size())
+            return {};
+
+        const WipeTower::ToolChangeResult &tcr = m_tool_changes[m_layer_idx][m_tool_change_idx++];
+        if (tcr.initial_tool != tcr.new_tool || gcodegen.writer().need_toolchange(tcr.new_tool))
+            throw Slic3r::RuntimeError("Timelapse tower filament does not match the active model filament.");
+        return append_tcr_creality(gcodegen, tcr, tcr.new_tool, tcr.print_z);
+    }
     bool WipeTowerIntegration::is_empty_wipe_tower_gcode(GCode &gcodegen, int extruder_id, bool finish_layer)
     {
         assert(m_layer_idx >= 0);
@@ -4033,7 +4286,9 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
 
         bool   ignore_sparse = false;
         if (gcodegen.config().wipe_tower_no_sparse_layers.value) {
-            ignore_sparse = (m_tool_changes[m_layer_idx].size() == 1 && m_tool_changes[m_layer_idx].front().initial_tool == m_tool_changes[m_layer_idx].front().new_tool);
+            ignore_sparse = (m_tool_changes[m_layer_idx].size() == 1 &&
+                             m_tool_changes[m_layer_idx].front().initial_tool == m_tool_changes[m_layer_idx].front().new_tool &&
+                             !m_tool_changes[m_layer_idx].front().extra_interlayer_wipe);
         }
 
         if (m_enable_timelapse_print && m_is_first_print) {
@@ -4128,7 +4383,8 @@ void GCode::PlaceholderParserIntegration::init(const GCodeWriter &writer)
 
 void GCode::PlaceholderParserIntegration::update_from_gcodewriter(const GCodeWriter &writer)
 {
-    memcpy(this->position.data(), writer.get_position().data(), sizeof(double) * 3);
+    const Vec3d position_on_plate = writer.get_position_on_plate();
+    memcpy(this->position.data(), position_on_plate.data(), sizeof(double) * 3);
     this->opt_position->values = this->position;
     this->opt_zhop->value = writer.get_zhop();
 
@@ -4446,6 +4702,7 @@ namespace DoExport {
         if (ret.size() < MAX_TAGS_COUNT) check(_(L("Layer change G-code")), config.layer_change_gcode.value);
         if (ret.size() < MAX_TAGS_COUNT) check(_(L("Time lapse G-code")), config.time_lapse_gcode.value);
         if (ret.size() < MAX_TAGS_COUNT) check(_(L("Change filament G-code")), config.change_filament_gcode.value);
+        if (ret.size() < MAX_TAGS_COUNT) check(_(L("Time flush G-code")), config.time_flush_gcode.value);
         if (ret.size() < MAX_TAGS_COUNT) check(_(L("Printing by object G-code")), config.printing_by_object_gcode.value);
         //if (ret.size() < MAX_TAGS_COUNT) check(_(L("Color Change G-code")), config.color_change_gcode.value);
         //Orca
@@ -4516,11 +4773,15 @@ double GCode::getLimitSpeed()
     return limitSpeed;
 }
 
-void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
+bool GCode::do_export(Print* print, const char* path, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb,
+                      PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb, const std::function<bool(const std::vector<float>&)>& accept_tower_plan, WipeTowerTiming* timing)
 {
     RetractConfigTrace trace("GCode.do_export", this);
     trace.note("CONTEXT", " print=", print, " writer=", &m_writer, " config=", &m_writer.config);
     BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " start " << " export path " << path;
+
+    // Creality: reset exclude-object metadata, the same GCode instance may export twice (automation)
+    m_exclude_object_end_infos.clear();
 
     PROFILE_CLEAR();
 
@@ -4537,11 +4798,11 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
 
     // Does the file exist? If so, we hope that it is still valid.
     if (print->is_step_done(psGCodeExport) && boost::filesystem::exists(boost::filesystem::path(path)))
-        return;
+        return true;
 
     BOOST_LOG_TRIVIAL(error) << boost::format("Will export G-code to %1% soon")%path;
     GCodeProcessor::s_IsBBLPrinter = print->is_BBL_printer();
-    print->set_started(psGCodeExport);
+    if (!m_idle_purge_analysis) print->set_started(psGCodeExport);
 
     // check if any custom gcode contains keywords used by the gcode processor to
     // produce time estimation and gcode toolpaths
@@ -4560,10 +4821,6 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     }
 
     BOOST_LOG_TRIVIAL(error) << "Exporting G-code..." << log_memory_info();
-
-    // Remove the old g-code if it exists.
-
-    boost::nowide::remove(path);
 
     fs::path file_path(path);
     fs::path folder = file_path.parent_path();
@@ -4584,8 +4841,10 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
         m_processor.result().pathological_probe_result_ready_callback =
             result->pathological_probe_result_ready_callback;
     }
-    GCodeOutputStream file(boost::nowide::fopen(path_tmp.c_str(), "wb"), m_processor);
-    if (! file.is_open()) {
+    const bool direct_output = !m_idle_purge_analysis && !accept_tower_plan;
+    GCodeOutputStream file(direct_output ? boost::nowide::fopen(path_tmp.c_str(), "wb") : nullptr, m_processor,
+                           bool(accept_tower_plan), timing);
+    if (direct_output && !file.is_open()) {
         BOOST_LOG_TRIVIAL(error) << std::string("G-code export to ") + path + " failed.\nCannot open the file for writing.\n" << std::endl;
         if (!fs::exists(folder)) {
             //fs::create_directory(folder);
@@ -4598,24 +4857,35 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     m_processor.s_creality_flush_time = 0;// print->config().creality_flush_time;
     BOOST_LOG_TRIVIAL(error) << "[PERF_TIMING] GCODE_GENERATE START";
     auto _perf_generate_start = std::chrono::steady_clock::now();
+    m_track_no_tower_idle_changes = (m_idle_purge_analysis || accept_tower_plan) && !print->has_wipe_tower();
+    if (m_idle_purge_analysis || accept_tower_plan) {
+        m_idle_purge_events.clear();
+        m_no_tower_idle_purge_events.clear();
+        file.set_idle_purge_events(&m_idle_purge_events, m_track_no_tower_idle_changes ? &m_no_tower_idle_purge_events : nullptr);
+    }
     try {
-        this->_do_export(*print, file, thumbnail_cb);
-        file.flush();
-        if (file.is_error()) {
-            file.close();
-            boost::nowide::remove(path_tmp.c_str());
-            throw Slic3r::RuntimeError(std::string("G-code export to ") + path + " failed\nIs the disk full?\n");
+        this->_do_export(*print, file, thumbnail_cb, plate_object_bitmap_cb);
+        if (!direct_output) {
+            check_placeholder_parser_failed();
+            print->throw_if_canceled();
+            if (m_idle_purge_analysis || !accept_tower_plan(m_idle_purge_events) || !file.save_candidate(path_tmp))
+                return false;
         }
-    } catch (std::exception & /* ex */) {
+        file.flush();
+        if (file.is_error())
+            throw Slic3r::RuntimeError(std::string("G-code export to ") + path + " failed\nIs the disk full?\n");
+        file.close();
+    } catch (...) {
         // Rethrow on any exception. std::runtime_exception and CanceledException are expected to be thrown.
         // Close and remove the file.
-        file.close();
-        boost::nowide::remove(path_tmp.c_str());
+        if (file.is_open()) {
+            file.close();
+            boost::nowide::remove(path_tmp.c_str());
+        }
         throw;
     }
-    file.close();
-    //file.write_md5(path_tmp);
-    check_placeholder_parser_failed();
+    if (!accept_tower_plan)
+        check_placeholder_parser_failed();
 
 #if ORCA_CHECK_GCODE_PLACEHOLDERS
     if (!m_placeholder_error_messages.empty()){
@@ -4699,6 +4969,29 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
                     print->set_status(
                         progress, phase,
                         PrintBase::SlicingStatus::PATHOLOGICAL_PROTECTION_PROGRESS);
+                });
+            bool exclude_object_id_block_written = false;
+            pathological_filter.set_output_callback(
+                [this, &exclude_object_id_block_written](std::string_view line, std::string& output, bool final) {
+                    if (exclude_object_id_block_written)
+                        return;
+                    bool marker = false;
+                    if (!line.empty()) {
+                        const bool has_lf = line.back() == '\n';
+                        if (has_lf)
+                            line.remove_suffix(1);
+                        marker = m_processor.process_exclude_object_output_line(
+                            line, static_cast<std::uint64_t>(output.size() - (has_lf ? 1 : 0)));
+                    }
+                    if (marker || final) {
+                        const std::string block = m_processor.build_exclude_object_id_block();
+                        if (!block.empty()) {
+                            if (final && !marker)
+                                BOOST_LOG_TRIVIAL(warning) << "GCode::do_export: EXECUTABLE_BLOCK_END tag not found, append the block at file end";
+                            output += block;
+                        }
+                        exclude_object_id_block_written = true;
+                    }
                 });
             if (!pathological_filter.process_file(path_tmp))
                 throw Slic3r::RuntimeError(
@@ -4889,6 +5182,7 @@ BOOST_LOG_TRIVIAL(error) << "Exporting G-code finished" << log_memory_info();
     PROFILE_UPDATE();
     PROFILE_OUTPUT(debug_out_path("gcode-export-profile.txt").c_str());
     BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " end";
+    return true;
 }
 
 // free functions called by GCode::_do_export()
@@ -5131,11 +5425,14 @@ static BambuBedType to_bambu_bed_type(BedType type)
     return bambu_bed_type;
 }
 
-void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb)
+void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb)
 {
     BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " start";
     PROFILE_FUNC();
 
+    m_pending_temperature_wait_after_tower.clear();
+    m_pending_low_tower_z_restore = false;
+    m_infill_start_speed.reset(0., 0., 0.);
     m_zaa_task_context.reset();
     for (const PrintObject* object : print.objects()) {
         const ZaaObjectSliceDecision& decision = object->zaa_slice_decision();
@@ -5156,7 +5453,19 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     // Cancellation or failure deliberately leaves it consumed; a stale repair
     // decision must never affect a later model or export.
     const bool pathological_protection_requested =
-        print.consume_pathological_protection_request();
+        !m_idle_purge_analysis && print.consume_pathological_protection_request();
+
+    m_model_time_flush.reset();
+    m_model_time_flush_id = -1;
+    m_time_flush_toolchanges.reset();
+    const auto& change_script = print.config().change_filament_gcode.value;
+    const auto& flush_script = print.config().time_flush_gcode.value;
+    if (print.config().time_flush_interval.value > 0. &&
+        change_script.find("time_flush_has_toolchange") != std::string::npos &&
+        flush_script.find("time_flush_has_toolchange") != std::string::npos)
+        m_time_flush_toolchanges = std::make_shared<TimeFlushToolchanges>();
+    file.configure_time_flush(print.full_print_config(), print.config().time_flush_interval.value,
+                              flush_script, m_time_flush_toolchanges);
 
     // modifies m_silent_time_estimator_enabled
     DoExport::init_gcode_processor(print.config(), m_processor,
@@ -5228,8 +5537,18 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     m_enable_cooling_markers = true;
     this->apply_print_config(print.config());
     m_solid_skeleton_mode_active = print.has_prime_volume_solid_skeleton();
+    // Custom-GCode purge mode: do not schedule first/second/third-layer in-model material changes.
+    m_no_wipe_tower_no_purge_mode_active = no_wipe_tower_no_purge_mode_enabled(print);
+    m_no_tower_thermal_purge_print = m_no_wipe_tower_no_purge_mode_active ? &print : nullptr;
+    m_no_wipe_tower_external_flush_count = 0;
+    m_no_wipe_tower_print_start_history = {};
+    m_no_wipe_tower_print_start_z = std::numeric_limits<coord_t>::min();
+    m_no_wipe_tower_print_start_layer = 0;
     // The migrated packing algorithm is enabled only by flushing into the object skeleton.
     m_flush_into_skeleton_packing_mode_active = flush_into_skeleton_packing_mode_enabled(print);
+    BOOST_LOG_TRIVIAL(warning) << "[NO_WIPE_TRACE] export mode no_wipe=" << m_no_wipe_tower_no_purge_mode_active
+                               << " skeleton_packing=" << m_flush_into_skeleton_packing_mode_active
+                               << " solid_skeleton=" << m_solid_skeleton_mode_active;
     m_solid_skeleton_tail_wipe_pending = false;
     m_solid_skeleton_start_corner_index = 0;
     m_solid_skeleton_start_corner_indices.clear();
@@ -5383,19 +5702,15 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                 objects_bbox.merge(inst.get_bounding_box());
             }
         }
-        // _bbox ???????
+        // Model instances use scene coordinates; the wipe tower is already plate-local.
+        objects_bbox.translate(-print.get_plate_origin());
 
         BoundingBoxf3 _bbox(objects_bbox);
         BoundingBoxf3 wipe_tower_bbox;
 
-        Vec3d plate_origin = print.get_plate_origin();
         if (print.has_wipe_tower())
         {
-            FakeWipeTower& towerdata = print.m_fake_wipe_tower;
-            stl_vertex     WipeTowerMini(towerdata.pos.x(), towerdata.pos.y(), 0);
-            stl_vertex     WipeTowerMax(towerdata.pos.x() + towerdata.width, towerdata.pos.y() + towerdata.depth, towerdata.height);
-            _bbox.merge(WipeTowerMini.cast<double>());
-            _bbox.merge(WipeTowerMax.cast<double>());
+            const FakeWipeTower& towerdata = print.m_fake_wipe_tower;
 
             const double brim_width = towerdata.brim_width;
             const double rotation   = print.config().wipe_tower_rotation_angle.value * M_PI / 180.0;
@@ -5408,11 +5723,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                 wipe_tower_bbox.merge(Vec3d(position.x(), position.y(), 0.0));
                 wipe_tower_bbox.merge(Vec3d(position.x(), position.y(), towerdata.height));
             }
+            // Use the same rotated, brim-inclusive bounds for the overall print range.
+            _bbox.merge(wipe_tower_bbox);
         }
-        _bbox.translate(-plate_origin);
-        objects_bbox.translate(-plate_origin);
-        if (wipe_tower_bbox.defined)
-            wipe_tower_bbox.translate(-plate_origin);
 
         BoundingBoxf bbox_bed(m_config.printable_area.values);
         float box_max_z = m_config.printable_height.value;
@@ -5429,7 +5742,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         float maxx = (_bbox.max.x()>bbox_bed.min.x() && _bbox.max.x()<bbox_bed.max.x())?_bbox.max.x():bbox_bed.max.x();
         file.write_format("; MAXX = %0.2f\n", maxx);
 
-        float maxy = (_bbox.max.y()>bbox_bed.min.y() && _bbox.max.x()<bbox_bed.max.y())?_bbox.max.y():bbox_bed.max.y();
+        float maxy = (_bbox.max.y()>bbox_bed.min.y() && _bbox.max.y()<bbox_bed.max.y())?_bbox.max.y():bbox_bed.max.y();
         file.write_format("; MAXY = %0.2f\n", maxy);
 
         float maxz = (_bbox.max.z()>0 && _bbox.max.z()<box_max_z)?_bbox.max.z():box_max_z;
@@ -5498,6 +5811,42 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     thumbnail_cb, print.get_plate_index(), thumbnails,
                     [&file](const char* sz) { file.write(sz); },
                     [&print]() { print.throw_if_canceled(); }, m_layer_count);
+            if (plate_object_bitmap_cb) {
+                PlateObjectBitmapParams bitmap_params;
+                bitmap_params.width = 300;
+                bitmap_params.height = 300;
+                bitmap_params.plate_id = print.get_plate_index();
+                bitmap_params.instances.reserve(print.num_object_instances());
+                for (const PrintObject* object : print.objects()) {
+                    for (const PrintInstance& instance : object->instances()) {
+                        if (instance.model_instance == nullptr)
+                            continue;
+                        PlateObjectBitmapInstance bitmap_instance;
+                        bitmap_instance.labeled_id = instance.model_instance->get_labeled_id();
+                        bitmap_instance.loaded_id  = instance.model_instance->loaded_id;
+                        if (const ModelObject* model_object = instance.model_instance->get_object(); model_object != nullptr) {
+                            bitmap_instance.object_name = model_object->name;
+                            const auto object_it = std::find(print.model().objects.begin(), print.model().objects.end(), model_object);
+                            const auto instance_it = std::find(model_object->instances.begin(), model_object->instances.end(), instance.model_instance);
+                            if (object_it != print.model().objects.end() && instance_it != model_object->instances.end()) {
+                                bitmap_instance.object_index = static_cast<int>(std::distance(print.model().objects.begin(), object_it));
+                                bitmap_instance.instance_index = static_cast<int>(std::distance(model_object->instances.begin(), instance_it));
+                            }
+                        }
+                        const Transform3d transformation = instance.model_instance->get_transformation().get_matrix();
+                        for (size_t row = 0; row < 4; ++row)
+                            for (size_t col = 0; col < 4; ++col)
+                                bitmap_instance.transformation[row * 4 + col] = transformation(row, col);
+                        bitmap_params.instances.emplace_back(std::move(bitmap_instance));
+                    }
+                }
+
+                PlateObjectBitmapData bitmaps = plate_object_bitmap_cb(bitmap_params);
+                GCodeThumbnails::export_plate_object_bitmaps_to_file(
+                    bitmaps,
+                    [&file](const char* sz) { file.write(sz); },
+                    [&print]() { print.throw_if_canceled(); });
+            }
         }
     }
 
@@ -5525,14 +5874,19 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     file.write_format("; EXECUTABLE_BLOCK_START\n");
 
     // SoftFever
-    if( m_enable_exclude_object)
+    if( m_enable_exclude_object) {
         file.write(set_object_info(&print));
+        // Creality: hand the id/name mapping to the processor before the body is streamed,
+        // so END_POS can be collected during the move-analysis pass (process_buffer).
+        m_processor.set_exclude_object_end_infos(m_exclude_object_end_infos);
+    }
 
     // adds tags for time estimators
     file.write_format(";%s\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::First_Line_M73_Placeholder).c_str());
 
     // Prepare the helper object for replacing placeholders in custom G-code and output filename.
     m_placeholder_parser_integration.parser = print.placeholder_parser();
+    m_placeholder_parser_integration.parser.set("time_flush_has_toolchange", false);
     m_placeholder_parser_integration.parser.update_timestamp();
     m_placeholder_parser_integration.context.rng = std::mt19937(std::chrono::high_resolution_clock::now().time_since_epoch().count());
     // Enable passing global variables between PlaceholderParser invocations.
@@ -5560,6 +5914,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     unsigned int initial_non_support_extruder_id = (unsigned int)-1;
     unsigned int final_extruder_id   = (unsigned int)-1;
     bool         has_wipe_tower      = false;
+    bool         has_timelapse_tower = false;
     const bool   enable_all_extruder_priming = false;
     std::vector<const PrintInstance*> 					print_object_instances_ordering;
     m_remaining_extruder_segment_uses.clear();
@@ -5587,6 +5942,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         this->set_extruders(print.extruders());
 
         has_wipe_tower = print.has_wipe_tower() && tool_ordering.has_wipe_tower();
+        has_timelapse_tower = print.needs_timelapse_tower() && tool_ordering.has_wipe_tower();
     } else {
         // Find tool ordering for all the objects at once, and the initial extruder ID.
         // If the tool ordering has been pre-calculated by Print class for wipe tower already, reuse it.
@@ -5596,6 +5952,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
             // No object to print was found, cancel the G-code export.
             throw Slic3r::SlicingError(_(L("No object can be printed. Maybe too small")));
         has_wipe_tower = print.has_wipe_tower() && tool_ordering.has_wipe_tower();
+        has_timelapse_tower = print.needs_timelapse_tower() && tool_ordering.has_wipe_tower();
 
         // Orca: support all extruder priming
         initial_extruder_id = (!is_bbl_printers && has_wipe_tower && !enable_all_extruder_priming) ?
@@ -5664,6 +6021,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     // Useful for sequential prints.
     this->placeholder_parser().set("current_object_idx", 0);
     // For the start / end G-code to do the priming and final filament pull in case there is no wipe tower provided.
+    // Only the export copy uses the actual plate tower. Keep the printer's
+    // purge preference independent of where its toolchange script runs.
+    m_config.purge_in_prime_tower.value = has_wipe_tower && print.config().purge_in_prime_tower.value;
     this->placeholder_parser().set("has_wipe_tower", has_wipe_tower);
     this->placeholder_parser().set("has_single_extruder_multi_material_priming", !is_bbl_printers && has_wipe_tower && enable_all_extruder_priming);
     this->placeholder_parser().set("total_toolchanges", std::max(0, print.wipe_tower_data().number_of_toolchanges)); // Check for negative toolchanges (single extruder mode) and set to 0 (no tool change).
@@ -6113,7 +6473,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     std::string printing_by_object_gcode = this->placeholder_parser_process("printing_by_object_gcode", print.config().printing_by_object_gcode.value, initial_extruder_id);
                     // Set first layer bed and extruder temperatures, don't wait for it to reach the temperature.
                     this->_print_first_layer_bed_temperature(file, print, printing_by_object_gcode, initial_extruder_id, false);
-                    this->_print_first_layer_extruder_temperatures(file, print, printing_by_object_gcode, initial_extruder_id, false);
+                    // Logical tools may share a physical nozzle through printer-side mapping.
+                    // Toolchange handles standby cooling; only restore the new object's active tool here.
+                    this->_print_first_layer_extruder_temperatures(file, print, printing_by_object_gcode, initial_extruder_id, false, true);
                     file.writeln(printing_by_object_gcode);
                 }
                 // Reset the cooling buffer internal state (the current position, feed rate, accelerations).
@@ -6152,8 +6514,8 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                 file.write(m_writer.travel_to_z(initial_layer_print_height + m_config.z_offset.value, "Move to the first layer height"));
             }
             // Prusa Multi-Material wipe tower.
-            if (has_wipe_tower && ! layers_to_print.empty()) {
-                m_wipe_tower.reset(new WipeTowerIntegration(&print, print.config(), print.get_plate_index(), print.get_plate_origin(), * print.wipe_tower_data().priming.get(), print.wipe_tower_data().tool_changes, *print.wipe_tower_data().final_purge.get()));
+            if ((has_wipe_tower || has_timelapse_tower) && ! layers_to_print.empty()) {
+                m_wipe_tower.reset(new WipeTowerIntegration(&print, print.config(), print.get_plate_index(), print.get_plate_origin(), * print.wipe_tower_data().priming.get(), print.wipe_tower_data().tool_changes, *print.wipe_tower_data().final_purge.get(), has_timelapse_tower));
                 m_wipe_tower->set_creality_cfs(print.getCrealityCFS());
 
                 m_wipe_tower->set_wipe_tower_depth(print.get_wipe_tower_depth());
@@ -6213,7 +6575,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     file.write("M1003 S0\n");
                 }
             }
-            if (m_wipe_tower)
+            if (m_wipe_tower && !m_wipe_tower->tower_only())
                 // Purge the extruder, pull out the active filament.
                 file.write(m_wipe_tower->finalize(*this));
         }
@@ -6296,6 +6658,11 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         // Modifies
         print.m_print_statistics));
     print.m_print_statistics.initial_tool = initial_extruder_id;
+    print.m_print_statistics.no_tower_external_flush_count = m_no_wipe_tower_external_flush_count;
+    if (m_no_wipe_tower_no_purge_mode_active) {
+        file.write_format("; no_tower_external_flush_count = %zu\n", m_no_wipe_tower_external_flush_count);
+        BOOST_LOG_TRIVIAL(info) << "[NO_TOWER_FLUSH] external_visits=" << m_no_wipe_tower_external_flush_count;
+    }
     if (!is_bbl_printers) {
         file.write_format("; total filament used [g] = %.2lf\n",
             print.m_print_statistics.total_weight);
@@ -6532,7 +6899,7 @@ void GCode::process_layers(
     std::vector<LayerPrintTask> layer_print_tasks;
     const size_t solid_skeleton_protected_layers = 2;
     const bool solid_skeleton_delayed_bootstrap_order =
-        print.has_prime_volume_solid_skeleton() && m_wipe_tower == nullptr &&
+        print.has_prime_volume_solid_skeleton() && (!m_wipe_tower || m_wipe_tower->tower_only()) &&
         layers_to_print.size() > solid_skeleton_protected_layers &&
         is_initial_object_layer(layers_to_print.front().second);
     const size_t no_wipe_tower_bootstrap_layers = 2;
@@ -6755,7 +7122,8 @@ void GCode::process_layers(
 
     // The pipeline is variable: The vase mode filter is optional.
     const auto generator = tbb::make_filter<void, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &print_object_instances_ordering, &layers_to_print, &layer_print_tasks, &layer_print_task_idx](tbb::flow_control& fc) -> LayerResult {
+        [this, &print, &print_object_instances_ordering, &layers_to_print, &layer_print_tasks, &layer_print_task_idx,
+         timing = output_stream.collecting_idle_purge_events()](tbb::flow_control& fc) -> LayerResult {
             if (layer_print_task_idx >= layer_print_tasks.size()) {
                 if (layer_print_task_idx == layer_print_tasks.size() + (m_pressure_equalizer ? 1 : 0)) {
                     fc.stop();
@@ -6771,7 +7139,8 @@ void GCode::process_layers(
                 const LayerPrintTask& task = layer_print_tasks[task_idx];
                 const std::pair<coordf_t, std::vector<LayerToPrint>>& layer = layers_to_print[task.source_layer_idx];
                 const LayerTools& layer_tools = task.layer_tools;
-                print.set_status(80, Slic3r::format(_(L("Generating G-code: layer %1%")), std::to_string(task_idx + 1)));
+                if (!timing)
+                    print.set_status(80, Slic3r::format(_(L("Generating G-code: layer %1%")), std::to_string(task_idx + 1)));
                 if (m_wipe_tower && layer_tools.has_wipe_tower && task.extruder_begin == 0)
                     m_wipe_tower->next_layer();
                 //BBS
@@ -6830,7 +7199,7 @@ void GCode::process_layers(
         [&gcode_editor = *this->m_gcode_editor.get(), &layers_extruder_adjustments, object_label](LayerResult in) -> LayerResult {
             // record gcode
             in.gcode = gcode_editor.process_layer(std::move(in.gcode), in.layer_id, layers_extruder_adjustments[in.gcode_store_pos],
-                                                  object_label, in.cooling_buffer_flush, false);
+                                                  object_label, in.cooling_buffer_flush, false, in.cooling_layer_end_z);
             return std::move(in);
         });
 
@@ -6859,7 +7228,7 @@ void GCode::process_layers(
     const auto write_gcode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [&gcode_editor = *this->m_gcode_editor.get(), &layers_extruder_adjustments](LayerResult in) -> LayerResult {
             in.gcode = gcode_editor.write_layer_gcode(
-                std::move(in.gcode), in.layer_id, in.layer_time, layers_extruder_adjustments[in.gcode_store_pos]);
+                std::move(in.gcode), in.layer_id, in.layer_time, layers_extruder_adjustments[in.gcode_store_pos], in.cooling_layer_end_z);
             return in;
         });
 
@@ -6909,7 +7278,10 @@ void GCode::process_layers(
 		m_last_flow = processor.layer_flow();
 		m_last_time = layerTime;
 		first_layer = false;
-        output_stream.process_gcode(s);
+        if (output_stream.time_flush_enabled())
+            s = output_stream.process_and_build_time_flush(s);
+        else
+            output_stream.process_gcode(s);
         float layerTime_new = processor.layer_time();
         float current_layer_time = layerTime_new - layerTime;
         if(current_layer_time > 60.0f)
@@ -6981,6 +7353,7 @@ void GCode::process_layers(
         layerTime_new = processor.layer_time();
 		if (!s.empty())
 		{
+			output_stream.write_layer_end_position();
 			std::string strTime = ";TIME_ELAPSED:" + std::to_string(layerTime_new) + "\n\n";
 			output_stream.write(strTime);
 		}
@@ -7068,7 +7441,8 @@ void GCode::process_layers(
     // step 1: generator
     // The pipeline is variable: The vase mode filter is optional.
     const auto generator = tbb::make_filter<void, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &layers_to_print, &layer_to_print_idx, single_object_idx, prime_extruder](tbb::flow_control& fc) -> LayerResult {
+        [this, &print, &tool_ordering, &layers_to_print, &layer_to_print_idx, single_object_idx, prime_extruder,
+         timing = output_stream.collecting_idle_purge_events()](tbb::flow_control& fc) -> LayerResult {
             if (layer_to_print_idx >= layers_to_print.size()) {
                 if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0)) {
                     fc.stop();
@@ -7081,7 +7455,8 @@ void GCode::process_layers(
                 }
             } else {
                 LayerToPrint &layer = layers_to_print[layer_to_print_idx ++];
-                print.set_status(80, Slic3r::format(_(L("Generating G-code: layer %1%")), std::to_string(layer_to_print_idx)));
+                if (!timing)
+                    print.set_status(80, Slic3r::format(_(L("Generating G-code: layer %1%")), std::to_string(layer_to_print_idx)));
                 //BBS
                 check_placeholder_parser_failed();
                 print.throw_if_canceled();
@@ -7139,7 +7514,7 @@ void GCode::process_layers(
         [&gcode_editor = *this->m_gcode_editor.get(), &layers_extruder_adjustments, object_label](LayerResult in) -> LayerResult {
             // record gcode
             in.gcode = gcode_editor.process_layer(std::move(in.gcode), in.layer_id, layers_extruder_adjustments[in.gcode_store_pos],
-                                                  object_label, in.cooling_buffer_flush, false);
+                                                  object_label, in.cooling_buffer_flush, false, in.cooling_layer_end_z);
             return std::move(in);
         });
 
@@ -7167,7 +7542,7 @@ void GCode::process_layers(
     const auto write_gcode = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [&gcode_editor = *this->m_gcode_editor.get(), &layers_extruder_adjustments](LayerResult in) -> LayerResult {
             in.gcode = gcode_editor.write_layer_gcode(
-                std::move(in.gcode), in.layer_id, in.layer_time, layers_extruder_adjustments[in.gcode_store_pos]);
+                std::move(in.gcode), in.layer_id, in.layer_time, layers_extruder_adjustments[in.gcode_store_pos], in.cooling_layer_end_z);
             return in;
         });
 
@@ -7218,12 +7593,15 @@ void GCode::process_layers(
 		m_last_flow = processor.layer_flow();
 		m_last_time = layerTime;
 		first_layer = false;
-        output_stream.write(s);
-
+        if (output_stream.time_flush_enabled())
+            output_stream.write_with_noprocess(output_stream.process_and_build_time_flush(s));
+        else
+            output_stream.write(s);
 
         float layerTime_new = processor.layer_time();
 		if (!s.empty())
 		{
+			output_stream.write_layer_end_position();
 			std::string strTime = ";TIME_ELAPSED:" + std::to_string(layerTime_new) + "\n\n";
 			output_stream.write(strTime);
 		}
@@ -7326,8 +7704,9 @@ PlaceholderParserIntegration &ppi = m_placeholder_parser_integration;
 
         if (const std::vector<double> &pos = ppi.opt_position->values; ppi.position != pos) {
             // Update G-code writer.
-            m_writer.set_position({ pos[0], pos[1], pos[2] });
-            this->set_last_pos(this->gcode_to_point({ pos[0], pos[1] }));
+            m_writer.set_position_on_plate({pos[0], pos[1], pos[2]});
+            const Vec3d internal_position = m_writer.get_position();
+            this->set_last_pos(this->gcode_to_point({internal_position(0), internal_position(1)}));
         }
 
         for (const Extruder &e : m_writer.extruders()) {
@@ -7480,7 +7859,6 @@ void GCode::print_machine_envelope(GCodeOutputStream &file, Print &print)
 int GCode::get_bed_temperature(const int extruder_id, const bool is_first_layer, const BedType bed_type,
     const std::vector<unsigned int>* extruder_ids) const
 {
-
     std::string bed_temp_key = is_first_layer ? get_bed_temp_1st_layer_key(bed_type) : get_bed_temp_key(bed_type);
     const ConfigOptionInts* bed_temp_opt = m_config.option<ConfigOptionInts>(bed_temp_key);
     const bool is_multi_nozzle_printer = !m_config.single_extruder_multi_material.value && m_config.nozzle_diameter.values.size() > 1;
@@ -7547,7 +7925,7 @@ void GCode::_print_first_layer_bed_temperature(GCodeOutputStream &file, Print &p
 // M104 - Set Extruder Temperature
 // M109 - Set Extruder Temperature and Wait
 // RepRapFirmware: G10 Sxx
-void GCode::_print_first_layer_extruder_temperatures(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait)
+void GCode::_print_first_layer_extruder_temperatures(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait, bool current_extruder_only)
 {
     // Is the bed temperature set by the provided custom G-code?
     int  temp_by_gcode = -1;
@@ -7564,7 +7942,7 @@ void GCode::_print_first_layer_extruder_temperatures(GCodeOutputStream &file, Pr
         m_writer.set_temperature(temp, wait, first_printing_extruder_id);
     } else {
         // Custom G-code does not set the extruder temperature. Do it now.
-        if (print.config().single_extruder_multi_material.value) {
+        if (current_extruder_only || print.config().single_extruder_multi_material.value) {
             // Set temperature of the first printing extruder only.
             int temp = print.config().nozzle_temperature_initial_layer.get_at(first_printing_extruder_id);
             if (temp > 0)
@@ -7998,6 +8376,15 @@ std::string GCode::generate_skirt(const Print&                     print,
     return gcode;
 }
 
+static bool matches_support_extrusion_role(ExtrusionRole entity_role, ExtrusionRole support_role)
+{
+    // Transition paths use the support-base material even with a separate interface
+    // material. Keep ironing separate so it is emitted last.
+    return entity_role == support_role ||
+           (support_role == erSupportMaterial && entity_role == erSupportTransition) ||
+           (support_role == erMixed && entity_role != erIroning);
+}
+
 static bool has_support_extrusions_for_role(const ExtrusionEntityCollection &support_fills,
                                              ExtrusionRole                    support_role)
 {
@@ -8007,7 +8394,7 @@ static bool has_support_extrusions_for_role(const ExtrusionEntityCollection &sup
         if (entity == nullptr)
             continue;
         const ExtrusionRole entity_role = entity->role();
-        if (entity_role != support_role && (support_role != erMixed || entity_role == erIroning))
+        if (!matches_support_extrusion_role(entity_role, support_role))
             continue;
         if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(entity)) {
             if (has_support_extrusions_for_role(*collection, support_role))
@@ -8092,7 +8479,8 @@ LayerResult GCode::process_layer(
     const bool solid_skeleton_task_filter_extruders =
         m_solid_skeleton_mode_active && layer_tools.preserve_extruder_order;
     const bool no_wipe_tower_task_filter_extruders =
-        m_flush_into_skeleton_packing_mode_active && layer_tools.preserve_extruder_order;
+        (m_no_wipe_tower_no_purge_mode_active || m_flush_into_skeleton_packing_mode_active) &&
+        layer_tools.preserve_extruder_order;
 
     // Extract 1st object_layer and support_layer of this set of layers with an equal print_z.
     coordf_t             print_z       = layer.print_z;
@@ -8203,11 +8591,31 @@ LayerResult GCode::process_layer(
         need_insert_timelapse_gcode_for_traditional = true;
     }
     bool has_insert_timelapse_gcode = false;
-    bool has_wipe_tower             = (layer_tools.has_wipe_tower && m_wipe_tower);
-    const bool no_prime_tower_first_layer_wall_first = first_layer && !has_wipe_tower && m_wipe_tower == nullptr;
+    bool has_wipe_tower = layer_tools.has_wipe_tower && m_wipe_tower && !m_wipe_tower->tower_only();
+    m_time_flush_uses_tower = m_wipe_tower && !m_wipe_tower->tower_only();
+    m_time_flush_layer_safe = !m_config.spiral_mode.value &&
+        m_config.time_flush_interval.value > 0. && !m_config.time_flush_gcode.value.empty();
+    bool has_time_flush_model = false;
+    // Protect every island, including a thin tip beside a much larger model.
+    // A 2 mm inset catches narrow sections even when their area is large.
+    if (m_time_flush_layer_safe) for (const LayerToPrint& candidate : layers) {
+        if (candidate.object_layer == nullptr)
+            continue;
+        for (const ExPolygon& island : candidate.object_layer->lslices) {
+            has_time_flush_model = true;
+            if (island.area() < scale_(5.) * double(scale_(5.)) ||
+                offset_ex(ExPolygons{island}, -scale_(2.)).empty())
+                m_time_flush_layer_safe = false;
+        }
+    }
+    m_time_flush_layer_safe = m_time_flush_layer_safe && has_time_flush_model;
+    const bool has_timelapse_tower = layer_tools.has_wipe_tower && m_wipe_tower && m_wipe_tower->tower_only();
+    const bool no_prime_tower_first_layer_wall_first = first_layer && !has_wipe_tower;
 
     const bool force_external_fill_flush =
         flush_into_skeleton_force_external_fill_flush(print, print_z);
+    const bool no_prime_tower_force_custom_gcode_fill_flush =
+        !has_wipe_tower && !print.config().enable_prime_tower.value && force_external_fill_flush;
     auto insert_timelapse_gcode = [this, print_z, &print, &current_extruder_or_first]() -> std::string {
         std::string gcode_res;
         if (!m_config.time_lapse_gcode.value.empty() && m_config.timelapse_type != TimelapseType::tlClose) {
@@ -8220,13 +8628,49 @@ LayerResult GCode::process_layer(
         return gcode_res;
     };
 
+    if (m_config.time_flush_interval.value > 0.0 && !m_config.time_flush_gcode.value.empty()) {
+        // Use exactly the same layer parameters and parser as timelapse G-code.
+        // Capture the layer index after the upcoming change_layer() increment.
+        // The actual flush script is evaluated later, when estimated time is available.
+        DynamicConfig config;
+        config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index + 1));
+        config.set_key_value("layer_z", new ConfigOptionFloat(print_z));
+        config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
+        gcode += this->placeholder_parser_process("time_flush_gcode",
+            ";TIME_FLUSH_CONTEXT: {layer_num} {layer_z} {max_layer_z}\n",
+            current_extruder_or_first(), &config);
+    }
+
     // BBS: don't use lazy_raise when enable spiral vase
     gcode += this->change_layer(print_z);  // this will increase m_layer_index
+    if (m_no_wipe_tower_no_purge_mode_active) {
+        // Several output tasks may share one physical Z. Count actual layers,
+        // including layers without a handoff, rather than tool changes.
+        const coord_t layer_z = scale_(print_z);
+        if (layer_z != m_no_wipe_tower_print_start_z) {
+            if (layer_z < m_no_wipe_tower_print_start_z) {
+                // A new sequential object must not inherit the previous
+                // object's high-Z deposit history.
+                m_no_wipe_tower_print_start_history = {};
+                m_no_wipe_tower_print_start_layer = 0;
+            } else if (m_no_wipe_tower_print_start_z != std::numeric_limits<coord_t>::min())
+                ++m_no_wipe_tower_print_start_layer;
+            m_no_wipe_tower_print_start_z = layer_z;
+        }
+        m_no_wipe_tower_print_start_history.advance(m_no_wipe_tower_print_start_layer);
+    }
+    struct PrintStartWallIndex {
+        bool built = false;
+        double max_half_width = 0.;
+        std::vector<double> half_widths;
+        std::unique_ptr<AABBTreeLines::LinesDistancer<Line>> distancer;
+    };
+    std::map<const Layer*, PrintStartWallIndex> print_start_wall_indices;
 
     m_layer = &layer;
     m_object_layer_over_raft = false;
     if(is_BBL_Printer()){
-        if (printer_structure == PrinterStructure::psI3 && !need_insert_timelapse_gcode_for_traditional && !m_spiral_vase && print.config().print_sequence == PrintSequence::ByLayer) {
+        if (printer_structure == PrinterStructure::psI3 && !has_timelapse_tower && !need_insert_timelapse_gcode_for_traditional && !m_spiral_vase && print.config().print_sequence == PrintSequence::ByLayer) {
             std::string timepals_gcode = insert_timelapse_gcode();
             gcode += timepals_gcode;
             m_writer.set_current_position_clear(false);
@@ -8239,7 +8683,7 @@ LayerResult GCode::process_layer(
             }
         }
     } else {
-        if (!m_config.time_lapse_gcode.value.empty() && !m_config.enable_prime_tower && m_config.timelapse_type != TimelapseType::tlClose) {
+        if (!m_config.time_lapse_gcode.value.empty() && !has_timelapse_tower && !m_config.enable_prime_tower && m_config.timelapse_type != TimelapseType::tlClose) {
             DynamicConfig config;
             config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index));
             config.set_key_value("layer_z", new ConfigOptionFloat(print_z));
@@ -8793,8 +9237,9 @@ LayerResult GCode::process_layer(
         const unsigned int entry_old_extruder_id = m_writer.extruder() != nullptr ?
             m_writer.extruder()->id() : (unsigned int)-1;
         auto no_wipe_tower_required_wipe_volume = [&](unsigned int old_extruder, unsigned int new_extruder) {
-            return flush_volume_from_matrix(m_config,
-                                            old_extruder, new_extruder);
+            const float matrix_volume = flush_volume_from_matrix(m_config, old_extruder, new_extruder);
+            return m_no_wipe_tower_no_purge_mode_active ?
+                std::max(matrix_volume, print.no_tower_thermal_purge_volume(print_z, old_extruder, new_extruder)) : matrix_volume;
         };
         const float entry_required_wipe_volume = entry_old_extruder_id != (unsigned int)-1 ?
             no_wipe_tower_required_wipe_volume(entry_old_extruder_id, extruder_id) : 0.f;
@@ -8803,11 +9248,20 @@ LayerResult GCode::process_layer(
             !solid_skeleton_task_skip_skeleton && !solid_skeleton_task_skeleton_only &&
             !no_wipe_bootstrap_shell_then_flush &&
             !no_wipe_top_shell_only_defer_infill &&
+            !no_prime_tower_force_custom_gcode_fill_flush &&
             !force_external_fill_flush &&
             !has_wipe_tower && m_solid_skeleton_mode_active && entry_old_extruder_id != (unsigned int)-1 &&
             entry_old_extruder_id != extruder_id && print.prime_volume_uses_solid_skeleton(extruder_id) &&
             entry_required_wipe_volume > EPSILON &&
             layer_tools.wiping_extrusions().skeleton_flush_volume(entry_old_extruder_id, extruder_id) + EPSILON >= entry_required_wipe_volume;
+
+        // Packing assigns skeletons to the incoming tool, including transitions
+        // from the previous layer. Collect them before the tower emits its wipe.
+        const float entry_tower_skeleton_volume = has_wipe_tower && m_flush_into_skeleton_packing_mode_active &&
+            !force_external_fill_flush && entry_old_extruder_id != (unsigned int)-1 &&
+            entry_old_extruder_id != extruder_id ?
+                layer_tools.wiping_extrusions().skeleton_flush_volume(entry_old_extruder_id, extruder_id) : 0.f;
+        bool entry_tower_skeleton_printed = false;
 
         auto entry_has_skeleton = [](const std::vector<ObjectByExtruder::Island::Region>& by_region) {
             for (const auto& region : by_region)
@@ -8867,7 +9321,7 @@ LayerResult GCode::process_layer(
                 const ObjectByExtruder::Island::Region& src = by_region[region_idx];
                 ObjectByExtruder::Island::Region&       dst = filtered[region_idx];
                 for (ExtrusionEntity* ee : src.infills)
-                    if (ee->role() != erIroning)
+                    if (ee->role() != erIroning && ee->role() != erSkinInfill)
                         dst.infills.emplace_back(ee);
             }
             return filtered;
@@ -8916,7 +9370,8 @@ LayerResult GCode::process_layer(
             !no_wipe_bootstrap_shell_then_flush &&
             !no_wipe_top_shell_only_defer_infill &&
             !no_prime_tower_first_layer_wall_first &&
-            !has_wipe_tower && m_flush_into_skeleton_packing_mode_active &&
+            !force_external_fill_flush &&
+            !has_wipe_tower && (m_no_wipe_tower_no_purge_mode_active || m_flush_into_skeleton_packing_mode_active) &&
             entry_old_extruder_id != (unsigned int)-1 && entry_old_extruder_id != extruder_id &&
             print.layer_filament_wipe_packing_uses_infill(print_z, entry_old_extruder_id, extruder_id) &&
             m_writer.need_toolchange(extruder_id) && objects_by_extruder_it != by_extruder.end();
@@ -9039,7 +9494,7 @@ LayerResult GCode::process_layer(
                 });
                 for (ExtrusionEntity* ee : src.infills) {
                     if (ee->role() == erInternalInfill &&
-                        (!m_flush_into_skeleton_packing_mode_active || lockedzag_region_has_skin ||
+                        (!(m_no_wipe_tower_no_purge_mode_active || m_flush_into_skeleton_packing_mode_active) || lockedzag_region_has_skin ||
                          no_wipe_tower_is_locked_zag_skeleton(no_wipe_tower_is_locked_zag_skeleton, ee)) &&
                         no_wipe_tower_preprinted_infill_entities.find(ee) == no_wipe_tower_preprinted_infill_entities.end())
                         dst.infills.emplace_back(ee);
@@ -9050,7 +9505,8 @@ LayerResult GCode::process_layer(
 
         std::vector<DeferredSkeletonFlush> entry_deferred_skeleton_flushes;
         float entry_deferred_skeleton_flush_volume = 0.f;
-        if (entry_solid_skeleton_prime_candidate && objects_by_extruder_it != by_extruder.end()) {
+        if ((entry_solid_skeleton_prime_candidate || entry_tower_skeleton_volume > EPSILON) &&
+            objects_by_extruder_it != by_extruder.end()) {
             for (InstanceToPrint& instance_to_print : instances_to_print) {
                 const unsigned int copy_id = static_cast<unsigned int>(instance_to_print.instance_id);
                 if (!layer_tools.wiping_extrusions().is_skeleton_flush_target(&instance_to_print.print_object, copy_id,
@@ -9074,7 +9530,7 @@ LayerResult GCode::process_layer(
                 }
             }
         }
-        bool entry_solid_skeleton_prime = !entry_deferred_skeleton_flushes.empty();
+        bool entry_solid_skeleton_prime = entry_solid_skeleton_prime_candidate && !entry_deferred_skeleton_flushes.empty();
 
         auto solid_skeleton_start_key = [&](const DeferredSkeletonFlush& deferred, unsigned int target_extruder) {
             BoundingBox skeleton_bbox;
@@ -9239,46 +9695,262 @@ LayerResult GCode::process_layer(
             this->set_origin(unscale(target_offset));
         };
 
-        auto no_wipe_tower_target_extrusions = [](const NoWipeTowerMaterialChangeTarget& target) {
+        auto no_wipe_tower_target_extrusions = [&](const NoWipeTowerMaterialChangeTarget& target) {
             ExtrusionEntitiesPtr extrusions;
+            // Match extrude_infill's first region. Candidate searching must
+            // stay in its selected infill island, not move to another region.
             for (const ObjectByExtruder::Island::Region& region : target.by_region)
-                for (ExtrusionEntity* ee : region.infills)
-                    extrusions.emplace_back(ee);
+                if (!region.infills.empty()) {
+                    extrusions = region.infills;
+                    break;
+                }
             return extrusions;
         };
 
         auto no_wipe_tower_find_material_change_start = [&](const NoWipeTowerMaterialChangeTarget& target,
+                                                            unsigned int target_extruder,
                                                             NoWipeTowerMaterialChangeEntrance& entrance) -> bool {
             ExtrusionEntitiesPtr extrusions = no_wipe_tower_target_extrusions(target);
             if (extrusions.empty())
                 return false;
+            const size_t nozzle_index = resolve_flow_nozzle_index(print, target_extruder + 1);
+            const double nozzle_diameter = print.config().nozzle_diameter.get_at(nozzle_index);
+            const ConfigOptionFloatOrPercent configured_width =
+                nozzle_variant_option(target.instance_to_print->print_object.config().line_width, nozzle_index);
+            double default_line_width = configured_width.percent ?
+                configured_width.get_abs_value(nozzle_diameter) : configured_width.value;
+            if (default_line_width <= 0.)
+                default_line_width = Flow::auto_extrusion_width(frPerimeter, float(nozzle_diameter));
             const Point start_reference = extrusions.front()->first_point();
-            entrance = no_wipe_tower_material_change_entrance(std::move(extrusions), start_reference, scale_(2.0));
+            entrance = no_wipe_tower_material_change_entrance(
+                std::move(extrusions), start_reference, scale_(5.0 * default_line_width));
             return entrance.valid;
         };
 
         size_t no_wipe_tower_material_change_first_target_idx = size_t(-1);
         ExtrusionRole no_wipe_tower_material_change_entry_role = erSolidInfill;
         NoWipeTowerMaterialChangeEntrance no_wipe_tower_material_change_entry;
-        auto no_wipe_tower_travel_to_first_material_change_target = [&](const std::vector<NoWipeTowerMaterialChangeTarget>& targets) -> bool {
+        const NoWipeTowerMaterialChangeTarget* no_wipe_tower_print_start_target = nullptr;
+        NoWipeTowerPrintStartOverride no_wipe_tower_print_start;
+        auto no_wipe_tower_travel_to_first_material_change_target =
+            [&](const std::vector<NoWipeTowerMaterialChangeTarget>& targets, unsigned int target_extruder) -> bool {
             no_wipe_tower_material_change_entry = NoWipeTowerMaterialChangeEntrance{};
             no_wipe_tower_material_change_first_target_idx = size_t(-1);
+            no_wipe_tower_print_start_target = nullptr;
+            no_wipe_tower_print_start = {};
             for (size_t target_idx = 0; target_idx < targets.size(); ++target_idx) {
                 const NoWipeTowerMaterialChangeTarget& target = targets[target_idx];
                 if (target.instance_to_print == nullptr || target.layer_to_print == nullptr)
                     continue;
                 no_wipe_tower_prepare_material_change_context(target);
                 NoWipeTowerMaterialChangeEntrance entrance;
-                if (no_wipe_tower_find_material_change_start(target, entrance)) {
+                if (no_wipe_tower_find_material_change_start(target, target_extruder, entrance)) {
                     no_wipe_tower_material_change_entry = entrance;
                     no_wipe_tower_material_change_first_target_idx = target_idx;
+                    no_wipe_tower_print_start_target = &target;
                     no_wipe_tower_material_change_entry_role = target.skeleton ? erInternalInfill : erSolidInfill;
+                    gcode += begin_model_time_flush(target_extruder, print_z);
                     gcode += this->travel_to(entrance.toolchange, no_wipe_tower_material_change_entry_role,
                                              "Travel to no-wipe-tower material change point");
                     return true;
                 }
+                // Exhaust paths in this receiver only. A failed parking-point
+                // search must not move the toolchange to another color island.
+                return false;
             }
             return false;
+        };
+
+        auto no_wipe_tower_select_print_start = [&]() {
+            const auto* target = no_wipe_tower_print_start_target;
+            if (!m_no_wipe_tower_no_purge_mode_active || target == nullptr || !target->skeleton ||
+                m_solid_skeleton_mode_active || m_solid_skeleton_prime_entrance_trim_pending ||
+                m_flush_into_skeleton_center_start_enabled)
+                return;
+            const Point original_start = no_wipe_tower_material_change_entry.start;
+            const Vec2d world_original = unscale(original_start) + m_origin;
+            const unsigned int tool = m_writer.extruder()->id();
+            const size_t nozzle_idx = resolve_flow_nozzle_index(print, tool + 1);
+            const double nozzle = print.config().nozzle_diameter.get_at(nozzle_idx);
+            const auto width_option = nozzle_variant_option(target->instance_to_print->print_object.config().line_width, nozzle_idx);
+            double width = width_option.percent ? width_option.get_abs_value(nozzle) : width_option.value;
+            if (width <= 0.)
+                width = Flow::auto_extrusion_width(frPerimeter, float(nozzle));
+            const double avoid_distance = 2. * width;
+            if (m_no_wipe_tower_print_start_history.separated(world_original, avoid_distance))
+                return;
+
+            size_t region_idx = 0;
+            while (region_idx < target->by_region.size() && target->by_region[region_idx].infills.empty())
+                ++region_idx;
+            if (region_idx == target->by_region.size())
+                return;
+            ExtrusionEntitiesPtr sources;
+            for (ExtrusionEntity* entity : target->by_region[region_idx].infills)
+                if (entity->role() != erSkinInfill && entity->role() != erIroning)
+                    sources.push_back(entity);
+            if (sources.empty())
+                return;
+            // Region::append flattens sortable fill collections into individual
+            // paths. Treat this already selected island/region as one group.
+            auto baseline = no_wipe_tower_print_start_baseline(sources, original_start);
+            if (!baseline)
+                return;
+            if (const auto* collection = dynamic_cast<const ExtrusionEntityCollection*>(baseline.get())) {
+                // Keep this first version on ordinary flat skeleton groups.
+                // Special or nested entities retain their existing emitter.
+                if (std::any_of(collection->entities.begin(), collection->entities.end(), [](const ExtrusionEntity* entity) {
+                        const auto* path = dynamic_cast<const ExtrusionPath*>(entity);
+                        return path == nullptr || path->role() != erInternalInfill || path->has_path3() ||
+                            path->is_force_no_extrusion() || path->zaa_path_policy() != ZaaPathPolicy::Conventional ||
+                            dynamic_cast<const ExtrusionPathSloped*>(path) != nullptr;
+                    }))
+                    return;
+            }
+            if (baseline->first_point() != original_start)
+                return;
+
+            auto candidates = no_wipe_tower_print_start_candidates(*baseline, 32);
+            if (candidates.size() < 2)
+                return;
+            const Layer* object_layer = target->layer_to_print->object_layer;
+            auto wall_clearance = [&](const Point& point) {
+                if (object_layer == nullptr)
+                    return avoid_distance;
+                auto& index = print_start_wall_indices[object_layer];
+                if (!index.built) {
+                    index.built = true;
+                    Lines lines;
+                    auto collect = [&](auto&& self, const ExtrusionEntity& entity) -> void {
+                        if (const auto* collection = dynamic_cast<const ExtrusionEntityCollection*>(&entity)) {
+                            for (const auto* child : collection->entities) self(self, *child);
+                        } else if (const auto* path = dynamic_cast<const ExtrusionPath*>(&entity)) {
+                            const double half_width = scale_(0.5 * double(path->width));
+                            for (const Line& line : path->polyline.lines()) {
+                                if (line.a == line.b) continue;
+                                lines.push_back(line);
+                                index.half_widths.push_back(half_width);
+                                index.max_half_width = std::max(index.max_half_width, half_width);
+                            }
+                        } else if (const auto* multi = dynamic_cast<const ExtrusionMultiPath*>(&entity)) {
+                            for (const auto& path : multi->paths) self(self, path);
+                        } else if (const auto* loop = dynamic_cast<const ExtrusionLoop*>(&entity)) {
+                            for (const auto& path : loop->paths) self(self, path);
+                        }
+                    };
+                    for (const LayerRegion* region : object_layer->regions())
+                        collect(collect, region->perimeters);
+                    if (!lines.empty())
+                        index.distancer = std::make_unique<AABBTreeLines::LinesDistancer<Line>>(std::move(lines));
+                }
+                double clearance = scale_(avoid_distance);
+                if (index.distancer)
+                    for (size_t idx : index.distancer->all_lines_in_radius(point, clearance + index.max_half_width))
+                        clearance = std::min(clearance, std::max(0.,
+                            index.distancer->get_line(idx).distance_to(point) - index.half_widths[idx]));
+                return unscale<double>(clearance);
+            };
+            const double original_clearance = wall_clearance(original_start);
+            double best_clearance = -1.;
+            double best_travel = std::numeric_limits<double>::max();
+            const NoWipeTowerPrintStartCandidate* best_candidate = nullptr;
+            std::set<std::pair<coord_t, coord_t>> seen;
+            for (const auto& candidate : candidates) {
+                if (candidate.start == original_start ||
+                    !m_no_wipe_tower_print_start_history.separated(unscale(candidate.start) + m_origin, avoid_distance))
+                    continue;
+                // A stable move-to-front changes the final path only when the
+                // selected child was last. The flat-group restriction above
+                // lets us check this without cloning the island per candidate.
+                Point output_end = baseline->last_point();
+                if (const auto* collection = dynamic_cast<const ExtrusionEntityCollection*>(baseline.get())) {
+                    if (candidate.child_indices.size() != 1)
+                        continue;
+                    const size_t index = candidate.child_indices.front();
+                    if (index >= collection->entities.size())
+                        continue;
+                    if (index + 1 == collection->entities.size()) {
+                        output_end = index > 0 ? collection->entities[index - 1]->last_point() :
+                            (candidate.reverse ? collection->entities.front()->first_point() :
+                                collection->entities.front()->last_point());
+                    }
+                } else if (candidate.reverse) {
+                    output_end = baseline->first_point();
+                }
+                if (output_end != baseline->last_point() ||
+                    !seen.emplace(candidate.start.x(), candidate.start.y()).second)
+                    continue;
+                const double clearance = wall_clearance(candidate.start);
+                // Moving away from recent deposits must not move closer to a wall.
+                if (clearance + EPSILON < original_clearance)
+                    continue;
+                const Point local_wipe_end = no_wipe_tower_material_change_entry.reverse_wipe.empty() ?
+                    original_start : no_wipe_tower_material_change_entry.reverse_wipe.last_point();
+                const double travel = candidate.start.distance_to(local_wipe_end);
+                if (clearance > best_clearance + EPSILON ||
+                    (std::abs(clearance - best_clearance) <= EPSILON && travel < best_travel)) {
+                    best_clearance = clearance;
+                    best_travel = travel;
+                    best_candidate = &candidate;
+                }
+            }
+            if (best_candidate != nullptr) {
+                auto output = no_wipe_tower_print_start_clone(*baseline, *best_candidate);
+                if (output && output->last_point() == baseline->last_point()) {
+                    no_wipe_tower_print_start.output = std::move(output);
+                    no_wipe_tower_print_start.original_start = original_start;
+                    no_wipe_tower_print_start.region_idx = region_idx;
+                }
+            }
+        };
+
+        auto no_wipe_tower_return_to_material_change_start = [&](const char* comment) -> std::string {
+            no_wipe_tower_select_print_start();
+            const auto& entrance = no_wipe_tower_material_change_entry;
+            const Point print_start = no_wipe_tower_print_start.output ?
+                no_wipe_tower_print_start.output->first_point() : entrance.start;
+            const Points& reverse_points = entrance.reverse_wipe.points;
+            if (reverse_points.size() < 2)
+                return this->travel_to(print_start, no_wipe_tower_material_change_entry_role, comment);
+
+            std::string return_gcode;
+            const double limit_speed = getLimitSpeed();
+            // A custom toolchange may have moved the nozzle. Rejoin at the
+            // parking point with the normal lifted travel before wiping.
+            if (this->last_pos() != entrance.toolchange ||
+                (m_writer.get_position().head<2>() - this->point_to_gcode(entrance.toolchange)).norm() > 0.002) {
+                return_gcode += m_writer.lift(LiftType::NormalLift, false, limit_speed);
+                return_gcode += this->travel_to(entrance.toolchange, no_wipe_tower_material_change_entry_role,
+                                                "Rejoin no-wipe-tower material change point");
+            }
+
+            return_gcode += "; NO_WIPE_TOWER_REVERSE_WIPE_START\n";
+            // Lower only Z. Keep the toolchange retraction until normal
+            // printing resumes at A; the return must never advance E.
+            m_writer.sync_lifted_to_nominal_z(m_nominal_z);
+            return_gcode += m_writer.unlift(limit_speed);
+            return_gcode += m_writer.travel_to_z(m_nominal_z, "Restore layer Z for reverse wipe", limit_speed);
+            const size_t nozzle_idx = get_physical_nozzle_index(m_config, m_writer.extruder()->id());
+            double wipe_speed = std::max(10., m_config.role_based_wipe_speed ?
+                m_writer.get_current_speed() / 60. : m_config.get_abs_value_at("wipe_speed", nozzle_idx));
+            if (limit_speed > 0.)
+                wipe_speed = std::min(wipe_speed, limit_speed);
+            // Bypass the travel planner so neither wall avoidance nor Z-hop
+            // replaces this existing skeleton prefix with a straight shortcut.
+            for (size_t idx = 1; idx < reverse_points.size(); ++idx)
+                return_gcode += m_writer.travel_to_xy(this->point_to_gcode(reverse_points[idx]),
+                                                      "Reverse wipe along no-wipe-tower infill", wipe_speed);
+            this->set_last_pos(reverse_points.back());
+            return_gcode += "; NO_WIPE_TOWER_REVERSE_WIPE_END\n";
+
+            // Wipe to this candidate's own start only. If it was a later
+            // independent path, travel normally to the original print start.
+            // Preserve all extrusion paths, their order and receiver allocation.
+            if (this->last_pos() != print_start) {
+                return_gcode += m_writer.lift(LiftType::NormalLift, false, limit_speed);
+                return_gcode += this->travel_to(print_start, no_wipe_tower_material_change_entry_role, comment);
+            }
+            return return_gcode;
         };
 
         auto no_wipe_tower_emit_material_change_targets = [&](const std::vector<NoWipeTowerMaterialChangeTarget>& targets,
@@ -9299,8 +9971,17 @@ LayerResult GCode::process_layer(
                 no_wipe_tower_prepare_material_change_context(target);
                 no_wipe_tower_remember_preprinted_infill(target);
                 infill_gcode += "; OBJECT_ID: " + std::to_string(target.instance_to_print->label_object_id) + "\n";
+                const auto* start_override = &target == no_wipe_tower_print_start_target && no_wipe_tower_print_start.output ?
+                    &no_wipe_tower_print_start : nullptr;
+                if (start_override)
+                    infill_gcode += "; NO_WIPE_TOWER_ROTATED_PRINT_START\n";
                 infill_gcode += this->extrude_infill(print, target.by_region, false, speed, use_skeleton_wipe_line_width,
-                                                          use_skeleton_wipe_speed);
+                                                          use_skeleton_wipe_speed, start_override);
+                if (&target == no_wipe_tower_print_start_target && m_no_wipe_tower_no_purge_mode_active) {
+                    const Point actual_start = start_override ? start_override->output->first_point() :
+                        no_wipe_tower_material_change_entry.start;
+                    m_no_wipe_tower_print_start_history.remember(unscale(actual_start) + m_origin);
+                }
             };
             for (size_t offset = 0; offset < targets.size(); ++offset)
                 emit_target(targets[(start_idx + offset) % targets.size()]);
@@ -9495,11 +10176,12 @@ LayerResult GCode::process_layer(
         const bool no_prime_tower_skeleton_order_candidate =
             m_solid_skeleton_mode_active &&
             !has_wipe_tower && !print.config().enable_prime_tower.value &&
-            !m_flush_into_skeleton_packing_mode_active &&
+            !m_no_wipe_tower_no_purge_mode_active && !m_flush_into_skeleton_packing_mode_active &&
             objects_by_extruder_it != by_extruder.end() && !is_anything_overridden &&
             !solid_skeleton_task_skeleton_only && !solid_skeleton_task_skip_skeleton &&
             !no_wipe_bootstrap_shell_then_flush && !no_wipe_top_shell_only_defer_infill &&
-            !no_wipe_top_deferred_infill_only && !force_external_fill_flush &&
+            !no_wipe_top_deferred_infill_only && !no_prime_tower_force_custom_gcode_fill_flush &&
+            !force_external_fill_flush &&
             !no_prime_tower_first_layer_wall_first;
         if (no_prime_tower_skeleton_order_candidate) {
             for (InstanceToPrint& instance_to_print : instances_to_print) {
@@ -9529,7 +10211,7 @@ LayerResult GCode::process_layer(
             entry_old_extruder_id != (unsigned int)-1 && entry_old_extruder_id != extruder_id ?
                 no_wipe_tower_required_wipe_volume(entry_old_extruder_id, extruder_id) : 0.f;
         const bool no_prime_tower_skeleton_can_absorb_required_volume =
-            !force_external_fill_flush &&
+            !no_prime_tower_force_custom_gcode_fill_flush && !force_external_fill_flush &&
             no_prime_tower_required_skeleton_volume > EPSILON &&
             no_prime_tower_skeleton_total_volume + EPSILON >= no_prime_tower_required_skeleton_volume;
 
@@ -9552,24 +10234,35 @@ LayerResult GCode::process_layer(
 
         auto entry_emit_deferred_skeleton_flushes = [&]() -> std::string {
             std::string skeleton_gcode;
-            skeleton_gcode += "; SOLID_SKELETON_PRIME_START\n";
+            skeleton_gcode += has_wipe_tower ? "; SKELETON_FLUSH_START\n" : "; SOLID_SKELETON_PRIME_START\n";
             const bool saved_flush_into_skeleton_tail_wipe_enabled = m_flush_into_skeleton_tail_wipe_enabled;
             const bool saved_flush_into_skeleton_center_start_enabled = m_flush_into_skeleton_center_start_enabled;
             m_flush_into_skeleton_tail_wipe_enabled = true;
             m_flush_into_skeleton_center_start_enabled = true;
-            if (m_writer.extruder() != nullptr)
+            if (!has_wipe_tower && m_writer.extruder() != nullptr)
                 m_writer.extruder()->set_retracted(0., 0.);
+            if (has_wipe_tower) {
+                // The custom toolchange moved to the purge chute. Start model
+                // travel there, without reusing the previous model's wipe path.
+                const Vec3d current = m_writer.get_position();
+                this->set_last_pos(this->gcode_to_point(Vec2d(current.x(), current.y())));
+                m_wipe.reset_path();
+            }
             for (const DeferredSkeletonFlush& deferred : entry_deferred_skeleton_flushes) {
                 if (deferred.instance_to_print == nullptr || deferred.layer_to_print == nullptr)
                     continue;
                 entry_prepare_deferred_skeleton_context(deferred);
                 set_solid_skeleton_start_corner_for(deferred, extruder_id);
                 skeleton_gcode += "; OBJECT_ID: " + std::to_string(deferred.instance_to_print->label_object_id) + "\n";
-                skeleton_gcode += this->extrude_infill(print, deferred.by_region, false, -1., true, true);
+                // Tower packing budgets the existing paths at their original width.
+                skeleton_gcode += this->extrude_infill(print, deferred.by_region, false, -1., !has_wipe_tower, true);
                 advance_solid_skeleton_start_corner_for(deferred, extruder_id);
             }
-            skeleton_gcode += "; SOLID_SKELETON_PRIME_END\n";
-            m_solid_skeleton_tail_wipe_pending = m_wipe.has_path();
+            skeleton_gcode += has_wipe_tower ? "; SKELETON_FLUSH_END\n" : "; SOLID_SKELETON_PRIME_END\n";
+            if (has_wipe_tower)
+                entry_tower_skeleton_printed = true;
+            else
+                m_solid_skeleton_tail_wipe_pending = m_wipe.has_path();
             m_flush_into_skeleton_tail_wipe_enabled = saved_flush_into_skeleton_tail_wipe_enabled;
             m_flush_into_skeleton_center_start_enabled = saved_flush_into_skeleton_center_start_enabled;
             return skeleton_gcode;
@@ -9595,7 +10288,20 @@ LayerResult GCode::process_layer(
                     }
                     has_insert_timelapse_gcode = true;
                 }
+                if (entry_tower_skeleton_volume > EPSILON) {
+                    // The volume deducted by planning must have physical paths to
+                    // print; never continue to the visible shell with a short purge.
+                    if (entry_deferred_skeleton_flush_volume + 0.01f < entry_tower_skeleton_volume)
+                        throw Slic3r::SlicingError("Planned skeleton flush paths are missing.");
+                    m_pending_skeleton_flush_gcode_generator = entry_emit_deferred_skeleton_flushes;
+                    m_pending_skeleton_flush_generator_volume = entry_tower_skeleton_volume;
+                }
                 gcode += m_wipe_tower->tool_change(*this, extruder_id, extruder_id == layer_tools.extruders.back());
+                if (entry_tower_skeleton_volume > EPSILON && !entry_tower_skeleton_printed) {
+                    m_pending_skeleton_flush_gcode_generator = nullptr;
+                    m_pending_skeleton_flush_generator_volume = 0.f;
+                    throw Slic3r::SlicingError("Tool change did not emit the planned skeleton flush.");
+                }
             }
         } else {
             if (entry_solid_skeleton_prime) {
@@ -9632,13 +10338,12 @@ LayerResult GCode::process_layer(
                        no_prime_tower_skeleton_can_absorb_required_volume &&
                        entry_old_extruder_id != (unsigned int)-1 && entry_old_extruder_id != extruder_id &&
                        m_writer.need_toolchange(extruder_id) &&
-                       no_wipe_tower_travel_to_first_material_change_target(no_prime_tower_skeleton_targets)) {
+                       no_wipe_tower_travel_to_first_material_change_target(no_prime_tower_skeleton_targets, extruder_id)) {
                 // Change directly on the skeleton and skip custom purge G-code. The skeleton itself
                 // carries the residual color; skin and visible walls are printed afterwards.
                 gcode += this->set_extruder(extruder_id, print_z, false, true, false);
-                gcode += this->travel_to(no_wipe_tower_material_change_entry.start,
-                                         no_wipe_tower_material_change_entry_role,
-                                         "Travel back to no-prime-tower skeleton material change start");
+                gcode += no_wipe_tower_return_to_material_change_start(
+                    "Travel back to no-prime-tower skeleton material change start");
                 gcode += no_wipe_tower_emit_material_change_targets(
                     no_prime_tower_skeleton_targets,
                     "SKELETON_HANDOFF",
@@ -9648,11 +10353,10 @@ LayerResult GCode::process_layer(
                     true);
                 no_prime_tower_skeleton_targets_emitted = true;
             } else if (!no_wipe_tower_primary_infill_targets.empty() &&
-                       no_wipe_tower_travel_to_first_material_change_target(no_wipe_tower_primary_infill_targets)) {
+                       no_wipe_tower_travel_to_first_material_change_target(no_wipe_tower_primary_infill_targets, extruder_id)) {
                 gcode += this->set_extruder(extruder_id, print_z, false, true, false);
-                gcode += this->travel_to(no_wipe_tower_material_change_entry.start,
-                                         no_wipe_tower_material_change_entry_role,
-                                         "Travel back to no-wipe-tower material change infill start");
+                gcode += no_wipe_tower_return_to_material_change_start(
+                    "Travel back to no-wipe-tower material change infill start");
                 const bool no_wipe_tower_first_target_is_skeleton =
                     no_wipe_tower_primary_infill_targets[no_wipe_tower_material_change_first_target_idx].skeleton;
                 const char* no_wipe_tower_material_change_label = no_wipe_top_deferred_infill_only ?
@@ -9664,7 +10368,7 @@ LayerResult GCode::process_layer(
                     no_wipe_tower_material_change_first_target_idx,
                     -1.,
                     false,
-                    false);
+                    true);
             } else {
                 gcode += this->set_extruder(extruder_id, print_z, print.config().print_sequence == PrintSequence::ByObject);
             }
@@ -9675,7 +10379,7 @@ LayerResult GCode::process_layer(
 #endif // SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
 
         // let analyzer tag generator aware of a role type change
-        if (layer_tools.has_wipe_tower && m_wipe_tower)
+        if (has_wipe_tower)
             m_last_processor_extrusion_role = erWipeTower;
 
         if (print.config().skirt_type == stCombined && !print.skirt().empty())
@@ -9701,8 +10405,8 @@ LayerResult GCode::process_layer(
                 if (mixed_it == mixed_slot_instances.end() || mixed_it->second.empty())
                     continue;
 
-                double lh = static_cast<double>(height);
-                if (lh <= 0.) lh = 0.2;
+                const double min_sublayer_height = print.config().mixed_color_min_sublayer_height.value;
+                const double legacy_lh = height > 0.f ? static_cast<double>(height) : 0.2;
 
                 // Group instances by their PrintObject so per-object gradient
                 // ratios can be applied independently (Bambu-aligned).
@@ -9727,6 +10431,19 @@ LayerResult GCode::process_layer(
 
                     // Compute per-object sub_heights if per-part gradient applies.
                     std::vector<double> obj_sub_heights = grp.sub_heights;
+                    double lh = legacy_lh;
+                    if (min_sublayer_height != 0.) {
+                        // Interleaved objects/support can make the global Z step
+                        // smaller than this object's layer. Apply the constraint
+                        // to its actual thickness, retaining the group's ratios.
+                        const Layer *object_layer = layers[instances.front()->layer_id].object_layer;
+                        if (object_layer != nullptr)
+                            lh = object_layer->height;
+                        const double group_height = std::accumulate(obj_sub_heights.begin(), obj_sub_heights.end(), 0.);
+                        if (group_height > 0.)
+                            for (double &sub_height : obj_sub_heights)
+                                sub_height *= lh / group_height;
+                    }
                     if (grp.is_gradient && !grp.per_object_gradient.empty()) {
                         auto og_it = grp.per_object_gradient.find(current_obj);
                         if (og_it != grp.per_object_gradient.end()) {
@@ -9738,6 +10455,16 @@ LayerResult GCode::process_layer(
                                 obj_sub_heights[ci] = r * lh;
                             }
                         }
+                    }
+
+                    // Enforce after ALL ratio overrides, so fixed mixes, global
+                    // gradients and per-object gradients share the same floor.
+                    if (min_sublayer_height != 0. &&
+                        !limit_mixed_sublayer_heights(obj_sub_heights, min_sublayer_height)) {
+                        throw SlicingError(Slic3r::format(_u8L(
+                            "Mixed filament %1% at Z=%2% mm cannot fit %3% sublayers with a minimum thickness of %4% mm. Increase the layer height or reduce Minimum mixed sublayer thickness."),
+                            grp.mixed_slot_0based + 1, print_z, obj_sub_heights.size(), min_sublayer_height),
+                            current_obj->id().id);
                     }
 
                     double cumulative_h = 0.0;
@@ -9796,7 +10523,8 @@ LayerResult GCode::process_layer(
         // Orca migration: this is the minimal first_visit state. Orca's full
         // InstanceVisit will eventually own the same decision together with island ordering.
         std::set<ObjectInstanceID> visited_instances;
-        if (!m_flush_into_skeleton_packing_mode_active && !no_prime_tower_skeleton_targets_emitted && !no_prime_tower_skeleton_targets.empty()) {
+        if (!m_no_wipe_tower_no_purge_mode_active && !m_flush_into_skeleton_packing_mode_active &&
+            !no_prime_tower_skeleton_targets_emitted && !no_prime_tower_skeleton_targets.empty()) {
             gcode += no_wipe_tower_emit_material_change_targets(
                 no_prime_tower_skeleton_targets, "ALL_SAME_COLOR_SKELETON", 0, -1., true, false);
             no_prime_tower_skeleton_targets_emitted = true;
@@ -9947,7 +10675,6 @@ LayerResult GCode::process_layer(
                         gcode += this->extrude_support(
                             // support_extrusion_role is erSupportMaterial, erSupportTransition, erSupportMaterialInterface or erMixed for
                             // all extrusion paths.
-                            /*instance_to_print.object_by_extruder.support->chained_path_from(m_last_pos, support_extrusion_role) */
                             *instance_to_print.object_by_extruder.support, support_extrusion_role);
 
                         // Make sure ironing is the last
@@ -10008,8 +10735,8 @@ LayerResult GCode::process_layer(
                         for (const auto& region : by_region) {
                             for (const ExtrusionEntity* ee : region.infills) {
                                 const ExtrusionRole role = ee->role();
-                                if (role == erSolidInfill || role == erTopSolidInfill || role == erBottomSurface ||
-                                    role == erBridgeInfill || role == erInternalBridgeInfill)
+                                if (role == erSolidInfill || role == erFloatingVerticalShell || role == erTopSolidInfill ||
+                                    role == erBottomSurface || role == erBridgeInfill || role == erInternalBridgeInfill)
                                     return true;
                             }
                         }
@@ -10125,7 +10852,8 @@ LayerResult GCode::process_layer(
                             print.used_physical_extruders_count() > 1 &&
                             entry_old_extruder_id != (unsigned int)-1 && entry_old_extruder_id != extruder_id &&
                             (has_bottom_top_shell_solid_infill(by_region_specific) ||
-                             (force_external_fill_flush && has_infill(by_region_specific)));
+                             ((no_prime_tower_force_custom_gcode_fill_flush || force_external_fill_flush) &&
+                              has_infill(by_region_specific)));
 
                         if (no_wipe_top_shell_only_defer_infill) {
                             extrude_all_perimeters();
@@ -10136,6 +10864,7 @@ LayerResult GCode::process_layer(
                             // Bottom shell bootstrap: keep the visible side walls in the current clean color,
                             // then use this same model/color hidden third-layer fill to change into the next color.
                             extrude_all_perimeters();
+                            gcode += this->extrude_skin(print, by_region_specific);
                             auto bootstrap_flush_infill = no_wipe_tower_filter_bootstrap_flush_infill(by_region_specific);
                             if (no_wipe_tower_has_infill(bootstrap_flush_infill)) {
                                 no_wipe_tower_bootstrap_flush_targets.push_back(NoWipeTowerMaterialChangeTarget{
@@ -10175,6 +10904,32 @@ LayerResult GCode::process_layer(
                             }
                         };
 
+                        // Toolchange and its assigned purge skeleton have already been emitted.
+                        // Complete any remaining structural skeleton before the walls, then
+                        // print normal solid/surface fill and protective skin in the model color.
+                        // Keep perimeter generation intact so wall_sequence still applies.
+                        auto extrude_skeleton_walls_and_fill = [&](const std::vector<ObjectByExtruder::Island::Region>& source) {
+                            std::vector<ObjectByExtruder::Island::Region> skeleton(source.size());
+                            std::vector<ObjectByExtruder::Island::Region> model_fill(source.size());
+                            for (size_t region_idx = 0; region_idx < source.size(); ++region_idx) {
+                                const auto& infills = source[region_idx].infills;
+                                const bool has_skin = std::any_of(infills.begin(), infills.end(), [](const ExtrusionEntity* ee) {
+                                    return ee->role() == erSkinInfill;
+                                });
+                                for (ExtrusionEntity* ee : infills) {
+                                    const bool is_skeleton = ee->role() == erInternalInfill &&
+                                        (has_skin || m_solid_skeleton_mode_active ||
+                                         no_wipe_tower_is_locked_zag_skeleton(no_wipe_tower_is_locked_zag_skeleton, ee));
+                                    (is_skeleton ? skeleton[region_idx] : model_fill[region_idx]).infills.emplace_back(ee);
+                                }
+                            }
+                            maybe_insert_timelapse_before_infill();
+                            extrude_visible_infill(skeleton);
+                            extrude_all_perimeters();
+                            extrude_visible_infill(model_fill);
+                            gcode += this->extrude_skin(print, source);
+                        };
+
                         if (no_wipe_top_deferred_infill_only) {
                             if (no_wipe_tower_preprinted_infill_entities.empty()) {
                                 auto deferred_top_infill = no_wipe_tower_filter_bootstrap_flush_infill(by_region_specific);
@@ -10183,119 +10938,57 @@ LayerResult GCode::process_layer(
                                     gcode += this->extrude_infill(print, deferred_top_infill, false);
                                 }
                             }
+                            gcode += this->extrude_skin(print, by_region_specific);
                             continue;
                         }
 
                         m_flush_into_skeleton_tail_wipe_enabled = flush_into_skeleton_order;
-                        if (m_flush_into_skeleton_packing_mode_active && !has_wipe_tower) {
-                            auto unprinted_infill = no_wipe_tower_filter_unprinted_infill(by_region_specific);
-                            if (no_prime_tower_first_layer_wall_first) {
-                                extrude_all_perimeters();
-                                if (no_wipe_tower_has_infill(unprinted_infill)) {
-                                    maybe_insert_timelapse_before_infill();
-                                    extrude_visible_infill(unprinted_infill);
-                                }
-                                gcode += this->extrude_skin(print, by_region_specific);
-                            } else {
-                                if (no_wipe_tower_has_infill(unprinted_infill)) {
-                                    maybe_insert_timelapse_before_infill();
-                                    extrude_visible_infill(unprinted_infill);
-                                }
-                                gcode += this->extrude_skin(print, by_region_specific);
-                                extrude_all_perimeters();
-                            }
+                        if ((m_no_wipe_tower_no_purge_mode_active || m_flush_into_skeleton_packing_mode_active) &&
+                            !has_wipe_tower) {
+                            extrude_skeleton_walls_and_fill(no_wipe_tower_filter_unprinted_infill(by_region_specific));
+                        } else if (has_wipe_tower && m_flush_into_skeleton_packing_mode_active) {
+                            // The incoming tool's purge skeleton precedes the tower wipe.
+                            // Continue with walls before normal fill and skin, regardless of infill_first.
+                            auto remaining_infill = entry_tower_skeleton_printed ?
+                                entry_filter_skeleton_infill_for_pair(by_region_specific, &instance_to_print.print_object,
+                                    copy_id, entry_old_extruder_id, extruder_id, false) : by_region_specific;
+                            extrude_skeleton_walls_and_fill(remaining_infill);
                         } else if (flush_into_skeleton_order) {
-                            if (post_solid_skeleton_prime_order) {
-                                // This color has just been primed in its own solid skeleton; keep the
-                                // rest of the same model behind it, with visible walls printed last.
-                                maybe_insert_timelapse_before_infill();
-
-                                if (can_defer_skeleton_flush) {
-                                    gcode += this->extrude_infill(print, filter_skeleton_infill(by_region_specific, false), false);
-                                    auto deferred_skeleton = filter_skeleton_infill(by_region_specific, true);
-                                    deferred_skeleton_flush_volume += skeleton_volume(deferred_skeleton);
-                                    deferred_skeleton_flushes.push_back(DeferredSkeletonFlush{
-                                        &instance_to_print,
-                                        &layer_to_print,
-                                        object_layer_over_raft,
-                                        std::move(deferred_skeleton)
-                                    });
-                                } else {
-                                    if (entry_forced_solid_skeleton)
-                                        gcode += this->extrude_infill(print, filter_skeleton_infill(by_region_specific, false), false);
-                                    else
-                                        extrude_visible_infill(by_region_specific);
-                                }
-                                gcode += this->extrude_skin(print, by_region_specific);
-                                extrude_all_perimeters();
-                            } else {
-                                // Finish the visible features of every same-color object before spending first-flush material on skeleton.
-                                extrude_all_perimeters();
-                                gcode += this->extrude_skin(print, by_region_specific);
-                                maybe_insert_timelapse_before_infill();
-
-                                if (can_defer_skeleton_flush) {
-                                    gcode += this->extrude_infill(print, filter_skeleton_infill(by_region_specific, false), false);
-                                    auto deferred_skeleton = filter_skeleton_infill(by_region_specific, true);
-                                    deferred_skeleton_flush_volume += skeleton_volume(deferred_skeleton);
-                                    deferred_skeleton_flushes.push_back(DeferredSkeletonFlush{
-                                        &instance_to_print,
-                                        &layer_to_print,
-                                        object_layer_over_raft,
-                                        std::move(deferred_skeleton)
-                                    });
-                                } else {
-                                    if (entry_forced_solid_skeleton)
-                                        gcode += this->extrude_infill(print, filter_skeleton_infill(by_region_specific, false), false);
-                                    else
-                                        extrude_visible_infill(by_region_specific);
-                                }
+                            // Skeleton reserved for the next toolchange must not be printed
+                            // in the current model color or included again in normal fill.
+                            if (can_defer_skeleton_flush) {
+                                auto deferred_skeleton = filter_skeleton_infill(by_region_specific, true);
+                                deferred_skeleton_flush_volume += skeleton_volume(deferred_skeleton);
+                                deferred_skeleton_flushes.push_back(DeferredSkeletonFlush{
+                                    &instance_to_print,
+                                    &layer_to_print,
+                                    object_layer_over_raft,
+                                    std::move(deferred_skeleton)
+                                });
                             }
+                            if (can_defer_skeleton_flush || entry_forced_solid_skeleton)
+                                extrude_skeleton_walls_and_fill(filter_skeleton_infill(by_region_specific, false));
+                            else
+                                extrude_skeleton_walls_and_fill(by_region_specific);
+                        } else if (post_solid_skeleton_prime_order) {
+                            if (entry_forced_solid_skeleton)
+                                extrude_skeleton_walls_and_fill(filter_skeleton_infill(by_region_specific, false));
+                            else
+                                extrude_skeleton_walls_and_fill(by_region_specific);
+                        } else if (no_prime_tower_skeleton_targets_emitted && !no_wipe_tower_preprinted_infill_entities.empty()) {
+                            extrude_skeleton_walls_and_fill(no_wipe_tower_filter_unprinted_infill(by_region_specific));
+                        } else if (no_prime_tower_custom_gcode_shell_handoff ||
+                                   (m_flush_into_skeleton_packing_mode_active && force_external_fill_flush && has_infill(by_region_specific))) {
+                            // External purge has completed; model surfaces follow the walls.
+                            extrude_skeleton_walls_and_fill(by_region_specific);
                         } else {
-                            if (post_solid_skeleton_prime_order) {
-                                // After a solid-skeleton prime, print skin before the visible walls.
-                                maybe_insert_timelapse_before_infill();
-                                if (entry_forced_solid_skeleton)
-                                    gcode += this->extrude_infill(print, filter_skeleton_infill(by_region_specific, false), false);
-                                else
-                                    extrude_visible_infill(by_region_specific);
-                                gcode += this->extrude_skin(print, by_region_specific);
-                                extrude_all_perimeters();
-                            } else {
-                                if (no_prime_tower_skeleton_targets_emitted && !no_wipe_tower_preprinted_infill_entities.empty()) {
-                                    auto unprinted_infill = no_wipe_tower_filter_unprinted_infill(by_region_specific);
-                                    if (no_wipe_tower_has_infill(unprinted_infill)) {
-                                        maybe_insert_timelapse_before_infill();
-                                        extrude_visible_infill(unprinted_infill);
-                                    }
-                                    gcode += this->extrude_skin(print, by_region_specific);
-                                    extrude_all_perimeters();
-                                } else
-                                if (no_prime_tower_custom_gcode_shell_handoff ||
-                                    (m_flush_into_skeleton_packing_mode_active && force_external_fill_flush && has_infill(by_region_specific))) {
-                                    if (no_prime_tower_first_layer_wall_first) {
-                                        extrude_all_perimeters();
-                                        maybe_insert_timelapse_before_infill();
-                                        extrude_visible_infill(by_region_specific);
-                                        gcode += this->extrude_skin(print, by_region_specific);
-                                    } else {
-                                        // After a custom-GCode purge on bottom/top shell layers, spend any residual color
-                                        // in hidden solid fill first and keep visible walls clean by printing them last.
-                                        maybe_insert_timelapse_before_infill();
-                                        extrude_visible_infill(by_region_specific);
-                                        gcode += this->extrude_skin(print, by_region_specific);
-                                        extrude_all_perimeters();
-                                    }
-                                } else {
-                                    // No skeleton flush: print walls first, then fill.
-                                    extrude_all_perimeters();
-                                    maybe_insert_timelapse_before_infill();
-                                    extrude_visible_infill(by_region_specific);
-                                    gcode += this->extrude_skin(print, by_region_specific);
-                                }
-                            }
+                            // Ordinary printing retains the region's wall/infill preference.
+                            extrude_perimeters_before_infill();
+                            maybe_insert_timelapse_before_infill();
+                            extrude_visible_infill(by_region_specific);
+                            gcode += this->extrude_skin(print, by_region_specific);
+                            extrude_perimeters_after_infill();
                         }
-                        extrude_perimeters_after_infill();
                         m_flush_into_skeleton_tail_wipe_enabled = saved_flush_into_skeleton_tail_wipe_enabled;
                     }
                     // ironing
@@ -10373,8 +11066,8 @@ LayerResult GCode::process_layer(
                     } else {
                         const auto gflavor = print.config().gcode_flavor.value;
                         if (gflavor == gcfKlipper) {
-                            m_writer.set_object_end_str(std::string("EXCLUDE_OBJECT_END NAME=") +
-                                                        get_instance_name(&instance_to_print.print_object, inst.id) + "\n");
+                            const std::string inst_name = get_instance_name(&instance_to_print.print_object, inst.id);
+                            m_writer.set_object_end_str(std::string("EXCLUDE_OBJECT_END NAME=") + inst_name + "\n");
                         } else if (gflavor == gcfMarlinLegacy || gflavor == gcfMarlinFirmware || gflavor == gcfRepRapFirmware) {
                             m_writer.set_object_end_str(std::string("M486 S-1\n"));
                         }
@@ -10411,11 +11104,10 @@ LayerResult GCode::process_layer(
                 }
 
                 if (!selected_bootstrap_flush_targets.empty() &&
-                    no_wipe_tower_travel_to_first_material_change_target(selected_bootstrap_flush_targets)) {
+                    no_wipe_tower_travel_to_first_material_change_target(selected_bootstrap_flush_targets, next_extruder_id)) {
                     gcode += this->set_extruder(next_extruder_id, print_z, false, true, false);
-                    gcode += this->travel_to(no_wipe_tower_material_change_entry.start,
-                                             no_wipe_tower_material_change_entry_role,
-                                             "Travel back to third-layer no-wipe material change infill start");
+                    gcode += no_wipe_tower_return_to_material_change_start(
+                        "Travel back to third-layer no-wipe material change infill start");
                     gcode += no_wipe_tower_emit_material_change_targets(
                         selected_bootstrap_flush_targets,
                         selected_bootstrap_flush_targets[no_wipe_tower_material_change_first_target_idx].skeleton ?
@@ -10579,8 +11271,10 @@ LayerResult GCode::process_layer(
                     }
                     set_solid_skeleton_start_corner_for(deferred, next_extruder_id);
                     skeleton_gcode += this->extrude_infill(print, deferred.by_region, false, -1.,
-                                                                 m_flush_into_skeleton_packing_mode_active || !has_wipe_tower,
-                                                                 m_flush_into_skeleton_packing_mode_active || !has_wipe_tower);
+                                                                 m_no_wipe_tower_no_purge_mode_active ||
+                                                                     m_flush_into_skeleton_packing_mode_active || !has_wipe_tower,
+                                                                 m_no_wipe_tower_no_purge_mode_active ||
+                                                                     m_flush_into_skeleton_packing_mode_active || !has_wipe_tower);
                     advance_solid_skeleton_start_corner_for(deferred, next_extruder_id);
                     if (this->config().gcode_label_objects) {
                         skeleton_gcode += std::string("; stop printing object ") +
@@ -10646,6 +11340,11 @@ LayerResult GCode::process_layer(
         }
         if (solid_skeleton_prime_completed_extruder == extruder_id)
             solid_skeleton_prime_completed_extruder = (unsigned int)-1;
+    }
+
+    if (has_timelapse_tower && active_layer_extruder_end == layer_tools.extruders.size()) {
+        gcode += m_wipe_tower->timelapse_tower_layer(*this);
+        m_last_processor_extrusion_role = erWipeTower;
     }
 
     // (Mixed sub-layer extrusion is now handled inline within the per-extruder loop above,
@@ -10735,6 +11434,15 @@ void GCode::apply_print_config(const PrintConfig &print_config)
 {
     m_writer.apply_print_config(print_config);
     m_config.apply(print_config);
+
+    // Without a prime tower, add the process-level material-change
+    // compensation to every logical tool's resolved restart-extra value.
+    if (!m_config.enable_prime_tower.value) {
+        const double extra = m_config.no_prime_tower_retract_restart_extra.value;
+        for (double &restart_extra : m_writer.config.retract_restart_extra_toolchange.values)
+            restart_extra += extra;
+    }
+
     m_scaled_resolution = scaled<double>(print_config.resolution.value);
 
 #if ORCA_CHECK_GCODE_PLACEHOLDERS
@@ -10800,6 +11508,10 @@ void GCode::append_full_config(const Print &print, std::string &str)
                     ss << std::fixed << std::setprecision(3) << "; " << key << " = " << dynamic_cast<const ConfigOptionFloats*>(cfg.option(key))->get_at(print.get_plate_index()) << "\n";
                 else
                    ss << std::fixed << std::setprecision(3) << "; " << key << " = " << 0.0 << "\n";
+            } else if (key == "filament_colour" || key == "default_filament_colour" || key == "filament_multi_colour") {
+                // G-code consumers expect RGB; keep RGBA in the project configuration.
+                const auto colours = gcode_rgb_colours(cfg.option<ConfigOptionStrings>(key)->values);
+                ss << "; " << key << " = " << serialize_string_values(key, colours) << "\n";
             } else if (key == "flush_volumes_matrix")
             {
                 std::vector<double> m_matrix = (cfg.option<ConfigOptionFloats>("flush_volumes_matrix"))->values;
@@ -11160,7 +11872,9 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
         if (zaa_geometry_cleanup && !zaa_prune_no_motion_paths(paths))
             return gcode;
         for (auto path = paths.begin(); path != paths.end();) {
-            const std::string path_gcode = this->_extrude(*path, description, speed_for_path(*path));
+            const ExtrusionPath *previous_path = path == paths.begin() ? &paths.back() : &*std::prev(path);
+            const ExtrusionPath *next_path = std::next(path) == paths.end() ? &paths.front() : &*std::next(path);
+            const std::string path_gcode = this->_extrude(*path, description, speed_for_path(*path), previous_path, next_path);
             if (path_gcode.empty()) {
                 path = paths.erase(path);
             } else {
@@ -11279,7 +11993,9 @@ std::string GCode::extrude_multi_path(ExtrusionMultiPath multipath, std::string 
     std::string gcode;
     for (auto path = multipath.paths.begin(); path != multipath.paths.end();) {
         // Do not install an empty or skipped path as a later wipe movement.
-        const std::string path_gcode = path->empty() ? std::string() : this->_extrude(*path, description, speed);
+        const ExtrusionPath *previous_path = path == multipath.paths.begin() ? nullptr : &*std::prev(path);
+        const ExtrusionPath *next_path = std::next(path) == multipath.paths.end() ? nullptr : &*std::next(path);
+        const std::string path_gcode = path->empty() ? std::string() : this->_extrude(*path, description, speed, previous_path, next_path);
         if (path_gcode.empty()) {
             path = multipath.paths.erase(path);
         } else {
@@ -11289,6 +12005,8 @@ std::string GCode::extrude_multi_path(ExtrusionMultiPath multipath, std::string 
     }
     if (multipath.paths.empty())
         return gcode;
+    // A connected multipath must finish before leaving the model.
+    gcode += time_flush_infill_marker(multipath.role());
 
     // BBS
     if (m_wipe.enable) {
@@ -11326,6 +12044,7 @@ std::string GCode::extrude_path(ExtrusionPath path, std::string description, dou
     std::string gcode = this->_extrude(path, description, speed);
     if (gcode.empty())
         return gcode;
+    gcode += time_flush_infill_marker(path.role());
     if (m_wipe.enable) {
         m_wipe.path = std::move(path.polyline);
         m_wipe.path.reverse();
@@ -11363,10 +12082,15 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
     return gcode;
 }
 
-// Extrude skin (erSkinInfill): keep it as a distinct group so it can use the first flush segment after a toolchange.
+// Extrude protective skin (erSkinInfill) after walls; it never absorbs toolchange purge.
 std::string GCode::extrude_skin(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region)
 {
     std::string gcode;
+    const auto extrude_skin_entity = [this](const ExtrusionEntity& entity) {
+        if (const auto* ring = dynamic_cast<const NoWipeTowerSkinLoop*>(&entity))
+            return this->extrude_entity(ring->path_from(m_last_pos), "skin");
+        return this->extrude_entity(entity, "skin");
+    };
     for (const ObjectByExtruder::Island::Region &region : by_region) {
         if (! region.infills.empty()) {
             ExtrusionEntitiesPtr skin_extrusions;
@@ -11384,9 +12108,9 @@ std::string GCode::extrude_skin(const Print &print, const std::vector<ObjectByEx
                     auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(fill);
                     if (eec) {
                         for (ExtrusionEntity *ee : eec->chained_path_from(m_last_pos).entities)
-                            gcode += this->extrude_entity(*ee, "skin");
+                            gcode += extrude_skin_entity(*ee);
                     } else
-                        gcode += this->extrude_entity(*fill, "skin");
+                        gcode += extrude_skin_entity(*fill);
                 }
             }
         }
@@ -11395,7 +12119,7 @@ std::string GCode::extrude_skin(const Print &print, const std::vector<ObjectByEx
 }
 
 // Chain the paths hierarchically by a greedy algorithm to minimize a travel distance.
-std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region, bool ironing, double speed, bool use_skeleton_wipe_line_width, bool use_skeleton_wipe_speed)
+std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region, bool ironing, double speed, bool use_skeleton_wipe_line_width, bool use_skeleton_wipe_speed, const NoWipeTowerPrintStartOverride* print_start)
 {
     std::string 		 gcode;
     ExtrusionEntitiesPtr extrusions;
@@ -11507,7 +12231,7 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
                 ScopedSkeletonFlushSlowdownSpeed scoped_skeleton_flush_slowdown_speed(m_skeleton_flush_slowdown_speed_active,
                                                                                        use_skeleton_wipe_speed);
 
-                // Skin (erSkinInfill) is printed separately after walls and skeleton.
+                // Protective skin (erSkinInfill) is printed separately after walls and skeleton.
                 // Only print skeleton (erInternalInfill and others) now.
                 ExtrusionEntitiesPtr skeleton_extrusions;
                 for (ExtrusionEntity *ee : extrusions) {
@@ -11517,7 +12241,10 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
 
                 // Print skeleton (flush/color-change may happen before this group)
                 if (!skeleton_extrusions.empty()) {
-                    Point skeleton_start_reference = m_last_pos;
+                    // Keep the original chaining reference and its source-side
+                    // direction changes. Only the selected region's output differs.
+                    Point skeleton_start_reference = print_start && print_start->region_idx == region_idx ?
+                        print_start->original_start : m_last_pos;
                     if (m_flush_into_skeleton_center_start_enabled) {
                         BoundingBox skeleton_bbox;
                         Points extrusion_points;
@@ -11533,6 +12260,16 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
                     }
 
                     chain_and_reorder_extrusion_entities(skeleton_extrusions, &skeleton_start_reference);
+                    if (print_start && print_start->region_idx == region_idx && print_start->output) {
+                        auto emit_locked = [&](auto&& self, const ExtrusionEntity& entity) -> void {
+                            if (const auto* collection = dynamic_cast<const ExtrusionEntityCollection*>(&entity))
+                                for (const auto* child : collection->entities) self(self, *child);
+                            else
+                                gcode += extrude_solid_skeleton_entity(entity, extrusion_name);
+                        };
+                        emit_locked(emit_locked, *print_start->output);
+                        continue;
+                    }
                     for (const ExtrusionEntity *fill : skeleton_extrusions) {
                         auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(fill);
                         if (eec) {
@@ -11563,14 +12300,23 @@ std::string GCode::extrude_support(const ExtrusionEntityCollection& support_fill
         extrusions.reserve(support_fills.entities.size());
         for (ExtrusionEntity* ee : support_fills.entities) {
             const auto role = ee->role();
-            if ((role == support_extrusion_role) || (support_extrusion_role == erMixed && role != erIroning)) {
+            if (matches_support_extrusion_role(role, support_extrusion_role)) {
                 extrusions.emplace_back(ee);
             }
         }
         if (extrusions.empty())
             return gcode;
 
-        //chain_and_reorder_extrusion_entities(extrusions, &m_last_pos);
+        // Rechain from the actual nozzle position after filtering by material.
+        // Keep deliberate orders (walls before infill, continuous ironing) intact.
+        // Chaining may reverse paths, so work on copies rather than changing the
+        // support geometry shared by object instances and subsequent exports.
+        ExtrusionEntityCollection ordered_support;
+        if (!support_fills.no_sort) {
+            ordered_support.append(extrusions);
+            chain_and_reorder_extrusion_entities(ordered_support.entities, &m_last_pos);
+            extrusions = ordered_support.entities;
+        }
 
         const double support_speed           = NOZZLE_CONFIG(support_speed);
         const double support_interface_speed = NOZZLE_CONFIG(support_interface_speed);
@@ -11660,21 +12406,635 @@ static void record_written_motion_lines(GCodeProcessor& processor, const char* g
     }
 }
 
+static constexpr size_t candidate_block_size = 256 * 1024;
+static constexpr size_t candidate_budget = 64 * 1024 * 1024;
+
+void GCode::GCodeOutputStream::write_bytes(const char* data, size_t size)
+{
+    if (f) {
+        if (std::fwrite(data, 1, size, f) != size)
+            throw Slic3r::RuntimeError("Failed to write G-code.");
+        return;
+    }
+    if (!m_buffer_candidate) return;
+    while (size > 0) {
+        if (m_buffer.empty() || m_buffer.back().size() == candidate_block_size) {
+            // Keep small plates verbatim. At the memory limit, compact completed
+            // blocks in place so that a verified large plate can still be published.
+            if (m_buffer_size + candidate_block_size > candidate_budget) {
+                std::string scratch(mz_compressBound(candidate_block_size), '\0');
+                for (std::string& block : m_buffer) {
+                    if (block.size() != candidate_block_size) continue;
+                    mz_ulong length = static_cast<mz_ulong>(scratch.size());
+                    if (mz_compress2(reinterpret_cast<unsigned char*>(scratch.data()), &length,
+                                  reinterpret_cast<const unsigned char*>(block.data()), candidate_block_size, MZ_BEST_SPEED) == MZ_OK &&
+                        length < candidate_block_size) {
+                        m_buffer_size -= candidate_block_size - length;
+                        std::string(scratch.data(), length).swap(block);
+                    }
+                }
+                if (m_buffer_size + candidate_block_size > candidate_budget) {
+                    m_buffer.clear();
+                    m_buffer_candidate = false;
+                    return;
+                }
+            }
+            m_buffer.emplace_back();
+            m_buffer.back().reserve(candidate_block_size);
+        }
+        const size_t n = std::min(size, candidate_block_size - m_buffer.back().size());
+        m_buffer.back().append(data, n);
+        m_buffer_size += n;
+        data += n;
+        size -= n;
+    }
+}
+
+bool GCode::GCodeOutputStream::save_candidate(const std::string& path)
+{
+    if (!m_buffer_candidate) return false;
+    f = boost::nowide::fopen(path.c_str(), "wb");
+    if (!f) throw Slic3r::RuntimeError("Cannot open G-code for writing: " + path);
+    std::string expanded;
+    for (const auto& block : m_buffer) {
+        // Only completed blocks are compressed. The last block is always raw.
+        if (&block == &m_buffer.back() || block.size() == candidate_block_size) {
+            write_bytes(block.data(), block.size());
+        } else {
+            expanded.resize(candidate_block_size);
+            mz_ulong size = candidate_block_size;
+            if (mz_uncompress(reinterpret_cast<unsigned char*>(expanded.data()), &size,
+                           reinterpret_cast<const unsigned char*>(block.data()), static_cast<mz_ulong>(block.size())) != MZ_OK ||
+                size != candidate_block_size)
+                throw Slic3r::RuntimeError("Cannot restore buffered G-code.");
+            write_bytes(expanded.data(), size);
+        }
+    }
+    m_buffer.clear();
+    return true;
+}
+
 void GCode::GCodeOutputStream::write_with_noprocess(const std::string& what)
 {
     if (!what.empty()) {
         const char* gcode = what.c_str();
-        // writes string to file
-        size_t byteSize = ::strlen(gcode);
-        size_t byteWrited = fwrite(gcode, 1, byteSize, this->f);
-        if (byteWrited != byteSize)
-        {
-            char buf[256];
-            sprintf(buf, "G-code export failed: code(%d)", errno);
-            throw std::runtime_error(buf);
-        }
-        record_written_motion_lines(m_processor, gcode, byteSize);
+        const size_t byteSize = ::strlen(gcode);
+        write_bytes(gcode, byteSize);
+        if (f || m_buffer_candidate)
+            record_written_motion_lines(m_processor, gcode, byteSize);
     }
+}
+
+std::string GCode::time_flush_tower_marker(const Vec2d& target) const
+{
+    if (!m_time_flush_layer_safe || !m_time_flush_uses_tower ||
+        m_config.time_flush_interval.value <= 0. || m_config.time_flush_gcode.value.empty())
+        return {};
+    return ";TIME_FLUSH_TOWER: " + float_to_string_decimal_point(target.x()) + " " +
+           float_to_string_decimal_point(target.y()) + "\n";
+}
+
+std::string GCode::time_flush_tower_entry(std::string travel, const Vec3d& departure, bool eligible) const
+{
+    if (!eligible || !m_time_flush_layer_safe || !m_time_flush_uses_tower ||
+        m_config.wipe_tower_no_sparse_layers || m_config.time_flush_interval.value <= 0. ||
+        m_config.time_flush_gcode.value.empty())
+        return travel;
+
+    // Keep the existing wipe/retract/lift preparation. The flush starts before
+    // the first XY transfer, but resumes at the final tower entrance, not at
+    // a slope-lift or perimeter-planner waypoint near the model.
+    Vec3d target = departure;
+    bool wiping = false;
+    bool travel_only = true;
+    size_t entry_start = std::string::npos;
+    const std::string wipe_start = ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Wipe_Start);
+    const std::string wipe_end = ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Wipe_End);
+    GCodeReader reader;
+    size_t start = 0;
+    while (start < travel.size()) {
+        size_t end = travel.find('\n', start);
+        end = end == std::string::npos ? travel.size() : end + 1;
+        reader.parse_buffer(travel.substr(start, end - start), [&](GCodeReader&, const GCodeReader::GCodeLine& line) {
+            if (line.raw().compare(0, wipe_start.size(), wipe_start) == 0) wiping = true;
+            if (line.raw().compare(0, wipe_end.size(), wipe_end) == 0) wiping = false;
+            if (!line.cmd_is("G0") && !line.cmd_is("G1") && !line.cmd_is("G2") && !line.cmd_is("G3"))
+                return;
+            for (size_t axis = X; axis <= Z; ++axis)
+                if (line.has(static_cast<Axis>(axis)))
+                    target[axis] = line.value(static_cast<Axis>(axis));
+            if (entry_start != std::string::npos && line.has_e())
+                travel_only = false;
+            // Spiral lift and wiping are preparation, not the tower transfer.
+            if (entry_start == std::string::npos && !wiping &&
+                (line.cmd_is("G0") || line.cmd_is("G1")) &&
+                !line.has_e() && (line.has_x() || line.has_y()))
+                entry_start = start;
+        });
+        start = end;
+    }
+    if (entry_start != std::string::npos && travel_only) {
+        const bool retracted = m_writer.extruder() != nullptr && m_writer.extruder()->retracted() > EPSILON;
+        if (travel.back() != '\n') travel += '\n';
+        travel += ";TIME_FLUSH_TOWER_ENTRY_END\n";
+        travel.insert(entry_start, ";TIME_FLUSH_TOWER_ENTRY: " + float_to_string_decimal_point(target.x()) + " " +
+                      float_to_string_decimal_point(target.y()) + " " + float_to_string_decimal_point(target.z()) +
+                      (retracted ? " 1\n" : " 0\n"));
+    }
+    return travel;
+}
+
+std::string GCode::record_no_tower_idle_change(unsigned int tool, coordf_t print_z)
+{
+    if (!m_track_no_tower_idle_changes || !m_no_tower_thermal_purge_print || m_writer.extruder() == nullptr ||
+        !m_writer.need_toolchange(tool) || print_z <= 0. || tool >= m_config.filament_diameter.size())
+        return {};
+    const unsigned int previous = m_writer.extruder()->id();
+    if (previous >= m_config.filament_diameter.size() || previous == tool)
+        return {};
+    const auto key = FillTower::layer_filament_wipe_packing_transition_key(print_z, previous, tool);
+    if (m_no_tower_idle_change && *m_no_tower_idle_change == key)
+        return {};
+    m_no_tower_idle_change = key;
+    return ";NO_TOWER_IDLE_CHANGE: " + std::to_string(key.print_z) + " " +
+        std::to_string(previous) + " " + std::to_string(tool) + " " +
+        float_to_string_decimal_point(m_config.filament_pre_flush_tower_time.get_at(tool)) + " " +
+        float_to_string_decimal_point(m_config.filament_pre_flush_tower_volume.get_at(tool)) + "\n";
+}
+
+std::string GCode::begin_model_time_flush(unsigned int tool, coordf_t print_z)
+{
+    std::string idle_change = record_no_tower_idle_change(tool, print_z);
+    if (!m_time_flush_toolchanges || !m_time_flush_layer_safe || m_time_flush_uses_tower ||
+        m_config.enable_prime_tower || !m_writer.multiple_extruders || m_pending_skeleton_flush_toolchange ||
+        m_writer.extruder() == nullptr || !m_writer.need_toolchange(tool) ||
+        (m_config.manual_filament_change && m_toolchange_count == 0))
+        return idle_change;
+    if (m_model_time_flush) {
+        if (m_model_time_flush->next_tool != tool || m_model_time_flush_id >= 0)
+            throw Slic3r::RuntimeError("Nested no-tower timed changes are not supported.\n");
+        return idle_change;
+    }
+    m_model_time_flush = std::make_shared<TimeFlushToolchange>();
+    m_model_time_flush->model_entry = true;
+    m_model_time_flush->next_tool = tool;
+    m_model_time_flush->preparation_retract = m_writer.extruder()->retracted();
+    return idle_change + ";TIME_FLUSH_MODEL_BEGIN\n";
+}
+
+std::string GCode::time_flush_infill_marker(ExtrusionRole role) const
+{
+    // Visible skin, top surfaces, bridges, ironing and support are not safe nodes.
+    if (role != erInternalInfill || !m_time_flush_layer_safe || m_time_flush_uses_tower ||
+        m_config.time_flush_interval.value <= 0. || m_config.time_flush_gcode.value.empty())
+        return {};
+    return ";TIME_FLUSH_INFILL\n";
+}
+
+void GCode::GCodeOutputStream::configure_time_flush(const DynamicPrintConfig& config, double interval,
+                                                     const std::string& script,
+                                                     std::shared_ptr<TimeFlushToolchanges> toolchanges)
+{
+    m_time_flush_toolchanges = std::move(toolchanges);
+    m_time_flush_config = &config;
+    m_time_flush_interval = interval;
+    m_time_flush_script = script;
+    m_time_flush_baseline = -1.0;
+    m_time_flush_feedrate = 0.0;
+    m_time_flush_model_fan.reset();
+    m_time_flush_skip_tower_travel = false;
+    m_time_flush_layer_context.clear();
+}
+
+static constexpr char tower_change_tag[] = ";IDLE_TOWER_CHANGE: ";
+
+void GCode::GCodeOutputStream::record_tower_change(const std::string& line)
+{
+    std::istringstream values(line.substr(sizeof(tower_change_tag) - 1));
+    values.imbue(std::locale::classic());
+    size_t id, old_tool, new_tool;
+    double minutes, volume;
+    if (!(values >> id >> old_tool >> new_tool >> minutes >> volume))
+        throw Slic3r::RuntimeError("Invalid idle tower change.\n");
+    const double now = m_processor.time_at_tower_change();
+    const auto* minimum = m_time_flush_config->option<ConfigOptionFloats>("filament_minimal_purge_on_wipe_tower");
+    m_pending_idle_purge_minimum = minimum && !minimum->values.empty() ? float(std::max(0., minimum->get_at(new_tool))) : 0.f;
+    if (m_idle_purge_events->size() <= id) m_idle_purge_events->resize(id + 1, 0.f);
+    (*m_idle_purge_events)[id] = m_idle_purge_clock.change(old_tool, new_tool, now, minutes, m_pending_idle_purge_minimum, volume);
+    m_pending_idle_purge = id;
+    if (m_timing)
+        m_timing->change(id, old_tool, new_tool, now, minutes, m_pending_idle_purge_minimum, volume, m_processor.result());
+}
+
+std::string GCode::GCodeOutputStream::process_and_build_time_flush(const std::string& gcode)
+{
+    // With periodic flushing off, the timing markers are the only observation points.
+    // Feed whole model spans to the original parser without parsing each motion twice.
+    if (m_idle_purge_events && !m_no_tower_idle_purge_events && m_time_flush_interval <= 0. &&
+        !m_time_flush_toolchanges && !m_time_flush_skip_tower_travel) {
+        size_t start = 0;
+        for (size_t pos = gcode.find(tower_change_tag); pos != std::string::npos; pos = gcode.find(tower_change_tag, pos)) {
+            if (pos != 0 && gcode[pos - 1] != '\n') {
+                pos += sizeof(tower_change_tag) - 1;
+                continue;
+            }
+            size_t end = gcode.find('\n', pos);
+            end = end == std::string::npos ? gcode.size() : end + 1;
+            m_processor.process_buffer(gcode.substr(start, end - start));
+            record_tower_change(gcode.substr(pos, end - pos));
+            start = pos = end;
+        }
+        if (start == 0) process_gcode(gcode);
+        else if (start < gcode.size()) process_gcode(gcode.substr(start));
+        return gcode;
+    }
+    const auto flavor = m_time_flush_config->opt_enum<GCodeFlavor>("gcode_flavor");
+    std::string result;
+    result.reserve(gcode.size());
+    GCodeReader reader;
+    size_t start = 0;
+    while (start < gcode.size()) {
+        // Once the periodic clock is running, uninterrupted motion lines have no
+        // scheduling decisions. The normal motion parser still sees every line.
+        if (m_time_flush_baseline >= 0. && !m_time_flush_skip_tower_travel) {
+            size_t pos = start;
+            while (pos + 2 < gcode.size() && gcode[pos] == 'G' &&
+                   gcode[pos + 1] >= '0' && gcode[pos + 1] <= '3' && gcode[pos + 2] == ' ') {
+                const size_t newline = gcode.find('\n', pos);
+                const size_t end = newline == std::string::npos ? gcode.size() : newline + 1;
+                const std::string_view motion(gcode.data() + pos, end - pos);
+                if (motion.find_first_of("Ff") != std::string_view::npos)
+                    reader.parse_buffer(std::string(motion), [this](GCodeReader&, const GCodeReader::GCodeLine& parsed) {
+                        if (parsed.has_f()) m_time_flush_feedrate = parsed.f();
+                    });
+                pos = end;
+            }
+            if (pos > start) {
+                const std::string motion = gcode.substr(start, pos - start);
+                m_processor.process_buffer(motion);
+                result += motion;
+                start = pos;
+                continue;
+            }
+        }
+        size_t end = gcode.find('\n', start);
+        end = end == std::string::npos ? gcode.size() : end + 1;
+        const std::string line = gcode.substr(start, end - start);
+        // Layer generation captures the same context as timelapse G-code. Keep it
+        // with the text through cooling / pressure equalization and the output pipeline.
+        constexpr const char* context_tag = ";TIME_FLUSH_CONTEXT: ";
+        if (line.compare(0, std::char_traits<char>::length(context_tag), context_tag) == 0) {
+            std::istringstream stream(line.substr(std::char_traits<char>::length(context_tag)));
+            stream.imbue(std::locale::classic());
+            int layer_num;
+            double layer_z, max_layer_z;
+            if (!(stream >> layer_num >> layer_z >> max_layer_z) ||
+                !std::isfinite(layer_z) || !std::isfinite(max_layer_z))
+                throw Slic3r::RuntimeError("Invalid time flush layer context.\n");
+            m_time_flush_layer_context.set_key_value("layer_num", new ConfigOptionInt(layer_num));
+            m_time_flush_layer_context.set_key_value("layer_z", new ConfigOptionFloat(layer_z));
+            m_time_flush_layer_context.set_key_value("max_layer_z", new ConfigOptionFloat(max_layer_z));
+        }
+        constexpr const char* entry_end_tag = ";TIME_FLUSH_TOWER_ENTRY_END";
+        if (line.compare(0, std::char_traits<char>::length(entry_end_tag), entry_end_tag) == 0)
+            m_time_flush_skip_tower_travel = false;
+        bool travel = false;
+        bool skip_motion = false;
+        std::string skipped_feedrate;
+        reader.parse_buffer(line, [this, flavor, &travel, &skip_motion, &skipped_feedrate](GCodeReader&, const GCodeReader::GCodeLine& parsed) {
+            m_time_flush_model_fan.track(parsed, flavor, true);
+            if ((parsed.cmd_is("G0") || parsed.cmd_is("G1") || parsed.cmd_is("G2") || parsed.cmd_is("G3")) && parsed.has_f())
+                m_time_flush_feedrate = parsed.f();
+            travel = (parsed.cmd_is("G0") || parsed.cmd_is("G1")) && !parsed.has_e() &&
+                     (parsed.has_x() || parsed.has_y() || parsed.has_z());
+            skip_motion = m_time_flush_skip_tower_travel &&
+                (parsed.cmd_is("G0") || parsed.cmd_is("G1") || parsed.cmd_is("G2") || parsed.cmd_is("G3")) &&
+                (parsed.has_x() || parsed.has_y() || parsed.has_z());
+            if (skip_motion) {
+                if (parsed.has_e())
+                    throw Slic3r::RuntimeError("Unexpected extrusion in time flush tower travel.\n");
+                // Preserve the writer's planned modal feedrate even though
+                // the model-to-tower movement has already been replaced.
+                if (parsed.has_f())
+                    skipped_feedrate = "G1 F" + float_to_string_decimal_point(parsed.f()) + "\n";
+            }
+        });
+        if (skip_motion) {
+            result += skipped_feedrate;
+            m_processor.process_buffer(skipped_feedrate);
+            start = end;
+            continue;
+        }
+        start = end;
+        // These internal markers only observe the motion stream. Keep them out of
+        // both the published text and the processor's source-line numbering.
+        if (m_no_tower_idle_purge_events && line.rfind(";NO_TOWER_IDLE_WIPE_BEGIN", 0) == 0) {
+            m_pending_no_tower_idle_purge = false;
+            continue;
+        }
+        constexpr const char no_tower_idle_tag[] = ";NO_TOWER_IDLE_CHANGE: ";
+        if (m_no_tower_idle_purge_events && line.rfind(no_tower_idle_tag, 0) == 0) {
+            std::istringstream values(line.substr(sizeof(no_tower_idle_tag) - 1));
+            values.imbue(std::locale::classic());
+            FillTower::LayerFilamentWipePackingTransition key;
+            double minutes, volume;
+            if (!(values >> key.print_z >> key.old_extruder >> key.new_extruder >> minutes >> volume))
+                throw Slic3r::RuntimeError("Invalid no-tower idle change.\n");
+            const double now = m_processor.time_at_tower_change();
+            const float thermal_volume = m_idle_purge_clock.change(key.old_extruder, key.new_extruder, now, minutes, 0.f, volume);
+            m_no_tower_idle_purge_events->emplace_back(key, thermal_volume);
+            m_pending_no_tower_idle_purge = true;
+            continue;
+        }
+        m_processor.process_buffer(line);
+        result += line;
+        if (line.rfind(";IDLE_TOWER_PURGE_BEGIN", 0) == 0)
+            m_pending_idle_purge = size_t(-1);
+        if (m_idle_purge_events && line.rfind(tower_change_tag, 0) == 0)
+            record_tower_change(line);
+
+        constexpr const char* tower_tag = ";TIME_FLUSH_TOWER: ";
+        constexpr const char* entry_tag = ";TIME_FLUSH_TOWER_ENTRY: ";
+        const bool tower_entry = line.compare(0, std::char_traits<char>::length(entry_tag), entry_tag) == 0;
+        constexpr const char* change_tag = ";TIME_FLUSH_TOOLCHANGE: ";
+        const bool model_node = line == ";TIME_FLUSH_MODEL_BEGIN\n" || line == ";TIME_FLUSH_MODEL_BEGIN\r\n";
+        const bool change_node = model_node || line.compare(0, std::char_traits<char>::length(change_tag), change_tag) == 0;
+        std::shared_ptr<const TimeFlushToolchange> toolchange;
+        Vec3d change_target = Vec3d::Zero();
+        double model_e = 0.;
+        size_t model_end = start;
+        std::string change_values;
+        if (change_node && !model_node) change_values = line.substr(std::char_traits<char>::length(change_tag));
+        if (model_node) {
+            const std::string tag = ";TIME_FLUSH_MODEL_END: ";
+            const size_t end = gcode.find(tag, start);
+            if (end == std::string::npos)
+                throw Slic3r::RuntimeError("Incomplete no-tower timed change.\n");
+            model_end = gcode.find('\n', end);
+            model_end = model_end == std::string::npos ? gcode.size() : model_end + 1;
+            change_values = gcode.substr(end + tag.size(), model_end - end - tag.size());
+        }
+        if (change_node) {
+            size_t id;
+            std::istringstream values(change_values);
+            values.imbue(std::locale::classic());
+            if (!(values >> id >> change_target.x() >> change_target.y() >> change_target.z()) ||
+                !change_target.allFinite() || !m_time_flush_toolchanges ||
+                (model_node && (!(values >> model_e) || !std::isfinite(model_e))))
+                throw Slic3r::RuntimeError("Invalid timed tower toolchange position.\n");
+            toolchange = m_time_flush_toolchanges->take(id);
+            if (toolchange->model_entry != model_node)
+                throw Slic3r::RuntimeError("Mismatched timed change destination.\n");
+        }
+        const bool tower_node = (change_node && !model_node) || tower_entry ||
+            line.compare(0, std::char_traits<char>::length(tower_tag), tower_tag) == 0;
+        const bool infill_node = line == ";TIME_FLUSH_INFILL\n" ||
+                                 line == ";TIME_FLUSH_INFILL\r\n" || line == ";TIME_FLUSH_INFILL";
+        const bool flush_node = change_node || tower_node || infill_node;
+        if (!flush_node && (!travel || m_time_flush_baseline >= 0.0))
+            continue;
+        const auto before = m_processor.time_flush_snapshot();
+        if (!before.absolute_xyz || !before.millimeters)
+            continue;
+        // Use the same layer-time update as the output pipeline so queued
+        // motions from this layer are included before checking the deadline.
+        if (flush_node)
+            m_processor.layer_time();
+        const double now = m_processor.get_time(PrintEstimatedStatistics::ETimeMode::Normal);
+        if (m_time_flush_baseline < 0.0) {
+            if (travel && before.model_motion) {
+                m_time_flush_baseline = now;
+                if (m_timing) m_timing->start_periodic(now);
+            }
+            continue;
+        }
+        // Count all printing time; only the explicitly safe nodes may trigger.
+        if (!flush_node)
+            continue;
+        const double elapsed = now - m_time_flush_baseline;
+        if (m_timing && m_time_flush_interval > 0.) {
+            using Kind = WipeTowerTiming::SiteKind;
+            const auto kind = change_node ? Kind::ToolChange : tower_entry ? Kind::TowerEntry : tower_node ? Kind::Tower : Kind::Infill;
+            if (!m_timing->periodic_site(now, m_time_flush_interval, m_pending_idle_purge, kind, before.tool))
+                continue;
+        }
+        if (m_time_flush_interval <= 0.0 || elapsed < m_time_flush_interval)
+            continue;
+
+        auto destination = before.coordinate;
+        bool entry_retracted = false;
+        size_t change_end = start;
+        const std::string change_end_tag = ";TIME_FLUSH_TOOLCHANGE_END\n";
+        if (toolchange) {
+            destination[X] = change_target.x();
+            destination[Y] = change_target.y();
+            destination[Z] = change_target.z();
+            change_end = model_node ? model_end : gcode.find(change_end_tag, start);
+            if (change_end == std::string::npos)
+                throw Slic3r::RuntimeError("Incomplete timed tower toolchange.\n");
+        } else if (tower_entry) {
+            std::istringstream stream(line.substr(std::char_traits<char>::length(entry_tag)));
+            stream.imbue(std::locale::classic());
+            int retracted;
+            if (!(stream >> destination[X] >> destination[Y] >> destination[Z] >> retracted) ||
+                !std::isfinite(destination[X]) || !std::isfinite(destination[Y]) ||
+                !std::isfinite(destination[Z]) || (retracted != 0 && retracted != 1))
+                throw Slic3r::RuntimeError("Invalid time flush tower entry.\n");
+            entry_retracted = retracted != 0;
+        } else if (tower_node) {
+            std::istringstream stream(line.substr(std::char_traits<char>::length(tower_tag)));
+            stream.imbue(std::locale::classic());
+            if (!(stream >> destination[X] >> destination[Y]) ||
+                !std::isfinite(destination[X]) || !std::isfinite(destination[Y]))
+                throw Slic3r::RuntimeError("Invalid time flush tower destination.\n");
+        }
+
+        PlaceholderParser parser = toolchange ? toolchange->parser : PlaceholderParser(m_time_flush_config);
+        if (toolchange) for (const auto& key : toolchange->inputs.keys())
+            parser.set(key, toolchange->inputs.option(key)->clone());
+        parser.set("time_flush_has_toolchange", bool(toolchange));
+        // Runtime placeholders have no ConfigDef; apply() cannot create these options.
+        const auto& return_position = (toolchange || tower_entry) ? destination : before.coordinate;
+        parser.set("return_x", return_position[X]);
+        parser.set("return_y", return_position[Y]);
+        parser.set("return_z", return_position[Z]);
+        for (const std::string& key : m_time_flush_layer_context.keys())
+            parser.set(key, m_time_flush_layer_context.option(key)->clone());
+        parser.set("current_tool", before.tool);
+        parser.set("time_flush_elapsed", elapsed);
+        if (!toolchange) {
+            parser.set("next_extruder", before.tool);
+            const auto* temperatures = m_time_flush_config->option<ConfigOptionInts>("nozzle_temperature");
+            const auto* layer = m_time_flush_layer_context.option<ConfigOptionInt>("layer_num");
+            if (layer != nullptr && layer->value <= 0)
+                temperatures = m_time_flush_config->option<ConfigOptionInts>("nozzle_temperature_initial_layer");
+            parser.set("new_filament_temp", temperatures != nullptr ? temperatures->get_at(before.tool) : 0);
+        }
+        // Use the same option for reads and writes so assignments are visible within this script.
+        DynamicConfig outputs = toolchange ? toolchange->outputs : DynamicConfig();
+        outputs.set_key_value("time_flush_interval", new ConfigOptionFloat(m_time_flush_interval));
+        PlaceholderParser::ContextData context = toolchange ? toolchange->context : PlaceholderParser::ContextData();
+        const unsigned int target_tool = toolchange ? toolchange->next_tool : before.tool;
+        std::string script, departure_controls, entry_controls;
+        if (toolchange) {
+            outputs.set_key_value("position", new ConfigOptionFloats({before.coordinate[X], before.coordinate[Y], before.coordinate[Z]}));
+            if (model_node) {
+                // A tower-only opt-in must not enable the unchanged no-tower branch.
+                // Compare complete expansions with identical inputs and RNG state.
+                auto ordinary_parser = parser;
+                ordinary_parser.set("time_flush_has_toolchange", false);
+                auto ordinary_outputs = outputs;
+                auto ordinary_context = context;
+                auto selected_outputs = outputs;
+                auto selected_context = context;
+                if (ordinary_parser.process(toolchange->change_template, target_tool, &ordinary_outputs, &ordinary_outputs, &ordinary_context) ==
+                    parser.process(toolchange->change_template, target_tool, &selected_outputs, &selected_outputs, &selected_context))
+                    continue;
+                const std::string begin_tag = ";TIME_FLUSH_MODEL_CHANGE_BEGIN\n";
+                const std::string end_tag = ";TIME_FLUSH_MODEL_CHANGE_END\n";
+                const size_t begin = gcode.find(begin_tag, start), end = gcode.find(end_tag, start);
+                if (begin == std::string::npos || end == std::string::npos || begin >= end || end >= model_end)
+                    throw Slic3r::RuntimeError("Incomplete no-tower material change block.\n");
+                // Only these generator-owned approach ranges are shortened.
+                // Keep object labels and controls; both custom templates stay whole.
+                const auto controls = [](const std::string& generated) {
+                    std::string kept;
+                    GCodeReader reader;
+                    reader.parse_buffer(generated, [&](GCodeReader&, const GCodeReader::GCodeLine& cmd) {
+                        if (cmd.cmd_is("G0") || cmd.cmd_is("G1") || cmd.cmd_is("G2") || cmd.cmd_is("G3")) {
+                            if (cmd.has_f()) kept += "G1 F" + float_to_string_decimal_point(cmd.f()) + "\n";
+                        } else if (!(cmd.cmd_is("G92") && cmd.has_e()) && !cmd.cmd_is("G10") && !cmd.cmd_is("G11") &&
+                                   cmd.raw().compare(0, 17, ";TIME_FLUSH_MODEL") != 0) {
+                            kept += cmd.raw() + "\n";
+                        }
+                    });
+                    return kept;
+                };
+                departure_controls = controls(gcode.substr(start, begin - start));
+                entry_controls = controls(gcode.substr(end + end_tag.size(), model_end - end - end_tag.size()));
+            }
+            script = toolchange->prefix + parser.process(toolchange->change_template, target_tool, &outputs, &outputs, &context);
+        }
+        if (!script.empty() && script.back() != '\n') script += '\n';
+        script += parser.process(m_time_flush_script, target_tool, &outputs, &outputs, toolchange ? &context : nullptr);
+        if (toolchange) script += "\n" + toolchange->suffix;
+        const double next_interval = outputs.option("time_flush_interval")->getFloat();
+        if (!std::isfinite(next_interval) || next_interval < 0.0)
+            throw Slic3r::RuntimeError("Time flush interval must be a finite, non-negative number.\n");
+        m_time_flush_interval = next_interval;
+        if (result.back() != '\n')
+            result += '\n';
+        // Internal infill may still be pressurized and at printing Z. Retract
+        // and lift only when a flush actually fires, not at every candidate.
+        const auto configured = [this, &before](const char* key, double fallback) {
+            const auto* option = m_time_flush_config->option<ConfigOptionFloats>(key);
+            return option != nullptr && !option->values.empty() ? option->get_at(before.tool) : fallback;
+        };
+        const bool needs_retraction = !toolchange && (!tower_node || (tower_entry && !entry_retracted));
+        const double retract = needs_retraction ? std::max(0., configured("retraction_length", 0.)) : 0.;
+        const double retract_feed = std::max(1., configured("retraction_speed", 30.)) * 60.;
+        const double prime_speed = configured("deretraction_speed", 0.);
+        const double prime_feed = prime_speed > 0. ? prime_speed * 60. : retract_feed;
+        const double resume_z = (toolchange || tower_entry) ? destination[Z] : before.coordinate[Z];
+        const double travel_z = std::max(resume_z, before.coordinate[Z] +
+            (tower_node && !tower_entry && !toolchange ? 0. : std::max(0.4, configured("z_hop", 0.4))));
+        std::string preparation = departure_controls;
+        if (model_node) {
+            const auto* firmware = m_time_flush_config->option<ConfigOptionBool>("use_firmware_retraction");
+            if (toolchange->preparation_retract > EPSILON) {
+                if (firmware != nullptr && firmware->value) preparation += "G10\n";
+                else {
+                    preparation += "M83\nG1 E-" + float_to_string_decimal_point(toolchange->preparation_retract) +
+                        " F" + float_to_string_decimal_point(retract_feed) + "\n";
+                    if (before.absolute_e) preparation += "M82\n";
+                }
+            }
+            if (before.absolute_e) preparation += "G92 E" + float_to_string_decimal_point(toolchange->preparation_e) + "\n";
+        }
+        if (retract > 0.) {
+            preparation += "M83\nG1 E-" + float_to_string_decimal_point(retract) +
+                           " F" + float_to_string_decimal_point(retract_feed) + "\n";
+            if (before.absolute_e)
+                preparation += "M82\n";
+        }
+        if (travel_z > before.coordinate[Z] + 0.01)
+            preparation += "G0 Z" + float_to_string_decimal_point(travel_z) + " F30000\n";
+        result += "; FLUSH_START\n; TIME_FLUSH_START\n" + preparation;
+        m_processor.process_buffer("; FLUSH_START\n; TIME_FLUSH_START\n" + preparation);
+        if (!script.empty()) {
+            if (script.back() != '\n')
+                script += '\n';
+            result += script;
+            m_processor.process_buffer(script);
+        }
+        const auto after = m_processor.time_flush_snapshot();
+        for (size_t axis = X; axis <= Z; ++axis) {
+            if (std::abs(after.origin[axis] - before.origin[axis]) > 0.01)
+                throw Slic3r::RuntimeError("Time flush G-code must restore the XYZ coordinate origin.\n");
+        }
+        if (after.tool != target_tool || after.absolute_xyz != before.absolute_xyz ||
+            after.absolute_e != before.absolute_e || after.millimeters != before.millimeters)
+            throw Slic3r::RuntimeError("Time flush G-code must select the expected tool and restore positioning modes and units.\n");
+
+        std::string resume;
+        const auto axis_value = [](char axis, double value) {
+            return std::string(1, axis) + float_to_string_decimal_point(value);
+        };
+        if (after.coordinate[Z] < travel_z - 0.01)
+            resume += "G0 " + axis_value('Z', travel_z) + " F30000\n";
+        if (std::abs(after.coordinate[X] - destination[X]) > 0.01 ||
+            std::abs(after.coordinate[Y] - destination[Y]) > 0.01)
+            resume += "G0 " + axis_value('X', destination[X]) + " " +
+                      axis_value('Y', destination[Y]) + " F30000\n";
+        if (std::max(after.coordinate[Z], travel_z) > resume_z + 0.01)
+            resume += "G0 " + axis_value('Z', resume_z) + " F30000\n";
+        if (retract > 0.) {
+            resume += "M83\nG1 E" + float_to_string_decimal_point(retract) +
+                      " F" + float_to_string_decimal_point(prime_feed) + "\n";
+            if (before.absolute_e)
+                resume += "M82\n";
+        }
+        const double expected_e = model_node ? model_e : toolchange ? toolchange->expected_e : before.coordinate[E] + after.origin[E];
+        if (before.absolute_e && (toolchange || std::abs(after.coordinate[E] + retract - before.coordinate[E]) > 0.01))
+            resume += "G92 " + axis_value('E', expected_e) + "\n";
+        if (m_time_flush_feedrate > 0.)
+            resume += "G1 F" + float_to_string_decimal_point(m_time_flush_feedrate) + "\n";
+        if (model_node)
+            resume += entry_controls;
+        const std::string_view replaced_gcode = toolchange ?
+            std::string_view(gcode).substr(start, change_end - start) : std::string_view();
+        resume += m_time_flush_model_fan.restore_after(replaced_gcode, flavor, true);
+        result += resume;
+        m_processor.process_buffer(resume);
+        result += "; TIME_FLUSH_END\n; FLUSH_END\n";
+        m_processor.process_buffer("; TIME_FLUSH_END\n; FLUSH_END\n");
+        m_processor.layer_time();
+        m_time_flush_baseline = m_processor.get_time(PrintEstimatedStatistics::ETimeMode::Normal);
+        if (m_timing) m_timing->flushed(m_time_flush_baseline, m_time_flush_interval);
+        // Tower volumes depend on time since tool use. The extra off-plate
+        // operation contributes elapsed time without replacing tower extrusion.
+        if (m_no_tower_idle_purge_events) {
+            m_idle_purge_clock.flush_all();
+            if (m_pending_no_tower_idle_purge)
+                m_no_tower_idle_purge_events->back().second = 0.f;
+        }
+        // Only a fired flush replaces this bounded travel block. Unexpired
+        // candidates keep the original slope lift and avoidance route intact.
+        if (toolchange)
+            start = model_node ? model_end : change_end + change_end_tag.size();
+        else if (tower_entry)
+            m_time_flush_skip_tower_travel = true;
+    }
+    return result;
+}
+
+void GCode::GCodeOutputStream::write_layer_end_position()
+{
+    // Read the final parsed position, including layer-end wipes, lifts and flush recovery.
+    const auto position = m_processor.time_flush_snapshot().coordinate;
+    this->writeln(";TIME_FLUSH_CANDIDATE: X" + float_to_string_decimal_point(position[X]) +
+                  " Y" + float_to_string_decimal_point(position[Y]) +
+                  " Z" + float_to_string_decimal_point(position[Z]));
 }
 
 void GCode::GCodeOutputStream::process_gcode(const std::string& gcode)
@@ -11688,19 +13048,17 @@ void GCode::GCodeOutputStream::write(const char *what)
 {
     if (what != nullptr) {
         const char* gcode = what;
-        // writes string to file
-        size_t byteSize = ::strlen(gcode);
-        size_t byteWrited = fwrite(gcode, 1, byteSize, this->f);
-        if (byteWrited != byteSize)
-        {
-            char buf[256];
-            sprintf(buf, "G-code export failed: code(%d)", errno);
-            throw std::runtime_error(buf);
-        }
+        const size_t byteSize = ::strlen(gcode);
+        write_bytes(gcode, byteSize);
 
+        // Start and between-object G-code bypass the layer filters.
+        if (m_time_flush_config != nullptr && time_flush_enabled())
+            m_time_flush_model_fan.track(std::string_view(gcode, byteSize),
+                m_time_flush_config->opt_enum<GCodeFlavor>("gcode_flavor"), true);
         //FIXME don't allocate a string, maybe process a batch of lines?
         m_processor.process_buffer(std::string(gcode));
-        record_written_motion_lines(m_processor, gcode, byteSize);
+        if (f || m_buffer_candidate)
+            record_written_motion_lines(m_processor, gcode, byteSize);
     }
 }
 
@@ -12071,7 +13429,46 @@ void GCode::smooth_speed_discontinuity_area(ExtrusionPaths& paths)
     paths       = std::move(inter_paths);
 }
 
-std::string GCode::_extrude(const ExtrusionPath &path_src, std::string description, double speed)
+static bool is_straight_bridge_wall(const ExtrusionPath &path)
+{
+    return path.role() == erOverhangPerimeter && path.polyline.points.size() >= 2 &&
+           Line(path.first_point(), path.last_point()).length() >= path.length();
+}
+
+// Keep the supported approach to a straight bridge from dipping below its speed.
+// Walk away from the shared endpoint and stop at a turn or the first segment
+// already at bridge speed, so unrelated overhangs on the same path are untouched.
+static void limit_bridge_anchor_slowdown(std::vector<ProcessedPoint> &points, const ExtrusionPath *bridge,
+                                        bool at_start, double min_speed)
+{
+    if (bridge == nullptr || !is_straight_bridge_wall(*bridge) || points.size() < 2 || min_speed <= 0.)
+        return;
+    const Point &anchor = at_start ? bridge->last_point() : bridge->first_point();
+    if ((at_start ? points.front().p : points.back().p) != anchor)
+        return;
+
+    Vec2d direction = (bridge->last_point() - bridge->first_point()).cast<double>();
+    const double length = direction.norm();
+    if (length <= SCALED_EPSILON)
+        return;
+    direction *= (at_start ? 1. : -1.) / length;
+    double previous_projection = 0.;
+    for (size_t offset = 0; offset + 1 < points.size(); ++offset) {
+        const size_t segment = at_start ? offset : points.size() - 2 - offset;
+        const Point &end = points[at_start ? segment + 1 : segment].p;
+        const Vec2d delta = (end - anchor).cast<double>();
+        const double projection = delta.dot(direction);
+        if (projection <= previous_projection ||
+            (delta - projection * direction).norm() > SCALED_EPSILON ||
+            points[segment].speed >= min_speed)
+            break;
+        points[segment].speed = float(min_speed);
+        previous_projection = projection;
+    }
+}
+
+std::string GCode::_extrude(const ExtrusionPath &path_src, std::string description, double speed,
+                           const ExtrusionPath *previous_path, const ExtrusionPath *next_path)
 {
     const bool apply_skeleton_flush_width =
         m_skeleton_flush_line_width > path_src.width + EPSILON &&
@@ -12087,6 +13484,7 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
         path_ptr = &widened_path;
     }
     const ExtrusionPath& path = *path_ptr;
+    const bool floating_shell_slowdown = path.get_customize_flag() == CustomizeFlag::cfFloatingVerticalShell;
 
     double limitSpeed = getLimitSpeed();
 
@@ -12304,7 +13702,8 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
     //BBS: path.first_point is 2D point. But in lazy raise case, lift z is done in travel_to function.
     //Add m_need_change_layer_lift_z when change_layer in case of no lift if m_last_pos is equal to path.first_point() by chance
     if (!zaa_active &&
-        (!m_last_pos_defined || m_last_pos != path.first_point() || m_need_change_layer_lift_z ||
+        (m_pending_low_tower_z_restore || !m_last_pos_defined ||
+         m_last_pos != path.first_point() || m_need_change_layer_lift_z ||
          (sloped != nullptr && !sloped->is_flat()))) {
         gcode += this->travel_to(
             path.first_point(),
@@ -12321,7 +13720,7 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
         m_writer.add_object_change_labels(gcode);
 
         // compensate retraction
-        gcode += this->unretract(limitSpeed);
+        gcode += this->unretract(limitSpeed, true);
         m_config.apply(m_calib_config);
         m_writer.config.apply(m_calib_config, true);
     }
@@ -12347,7 +13746,8 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
             acceleration = m_config.get_abs_value_at("bridge_acceleration", cur_extruder_index());
         } else if (m_config.get_abs_value_at("sparse_infill_acceleration", cur_extruder_index()) > 0 && (path.role() == erInternalInfill || path.role() == erSkinInfill)) {
             acceleration = m_config.get_abs_value_at("sparse_infill_acceleration", cur_extruder_index());
-        } else if (m_config.get_abs_value_at("internal_solid_infill_acceleration", cur_extruder_index()) > 0 && (path.role() == erSolidInfill)) {
+        } else if (m_config.get_abs_value_at("internal_solid_infill_acceleration", cur_extruder_index()) > 0 &&
+                   (path.role() == erSolidInfill || path.role() == erFloatingVerticalShell)) {
             acceleration = m_config.get_abs_value_at("internal_solid_infill_acceleration", cur_extruder_index());
         } else if (NOZZLE_CONFIG(outer_wall_acceleration) > 0 && is_external_perimeter(path.role())) {
             acceleration = NOZZLE_CONFIG(outer_wall_acceleration);
@@ -12476,6 +13876,10 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
             speed = NOZZLE_CONFIG(sparse_infill_speed);
         } else if (path.role() == erSolidInfill) {
             speed = NOZZLE_CONFIG(internal_solid_infill_speed);
+        } else if (path.role() == erFloatingVerticalShell) {
+            speed = floating_shell_slowdown ? NOZZLE_CONFIG(bridge_speed) :
+                nozzle_variant_abs_value(m_config.vertical_shell_speed,
+                    get_physical_nozzle_index(m_config, path_extruder_id), NOZZLE_CONFIG(internal_solid_infill_speed));
         } else if (path.role() == erTopSolidInfill) {
             speed = NOZZLE_CONFIG(top_surface_speed);
         } else if (path.role() == erIroning) {
@@ -12575,8 +13979,9 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
     bool variable_speed = false;
     std::vector<ProcessedPoint> new_points {};
 
+    // Bridge infill keeps its dedicated bridge speed; only walls use dynamic overhang slowdown.
     if (!zaa_active && NOZZLE_CONFIG(enable_overhang_speed) && !m_config.overhang_speed_classic && !this->on_first_layer() &&
-        (is_bridge(path.role()) || is_perimeter(path.role()))) {
+        is_perimeter(path.role())) {
             bool is_external = is_external_perimeter(path.role());
             double ref_speed = is_external ? NOZZLE_CONFIG(outer_wall_speed) : NOZZLE_CONFIG(inner_wall_speed);
             if (ref_speed == 0)
@@ -12611,19 +14016,26 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
             new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
                                                                             ref_speed, speed, m_config.slowdown_for_curled_perimeters);
 
+            // Preserve the estimator's segmentation and fan boundaries when adjusting speeds.
             variable_speed = std::any_of(new_points.begin(), new_points.end(),
                                          [speed](const ProcessedPoint &p) { return fabs(double(p.speed) - speed) > 1; });// Ignore small speed variations (under 1mm/sec)
 
+            // Only adjacent, collinear bridge anchors qualify. Keep curl protection,
+            // scarf speeds and the path's existing speed/volumetric limits intact.
+            if (!sloped && !m_config.slowdown_for_curled_perimeters &&
+                (path.role() == erPerimeter || path.role() == erExternalPerimeter)) {
+                const double anchor_speed = std::min(speed, double(NOZZLE_CONFIG(bridge_speed)));
+                limit_bridge_anchor_slowdown(new_points, previous_path, true, anchor_speed);
+                limit_bridge_anchor_slowdown(new_points, next_path, false, anchor_speed);
+            }
+
     }
     // check if the line is straight line, which mean if the wall is bridge
-    if (path.role() == erOverhangPerimeter) {
-        Line line(path.first_point(), path.last_point());
-        if (line.length() >= path.length()) {
-            speed          = NOZZLE_CONFIG(bridge_speed);
-            if (EXTRUDER_CONFIG(filament_max_volumetric_speed) > 0)
-                speed = std::min(speed, EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm);
-            variable_speed = false;
-        }
+    if (is_straight_bridge_wall(path)) {
+        speed = NOZZLE_CONFIG(bridge_speed);
+        if (EXTRUDER_CONFIG(filament_max_volumetric_speed) > 0)
+            speed = std::min(speed, EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm);
+        variable_speed = false;
     }
 
     double F = speed * 60;  // convert mm/sec to mm/min
@@ -12674,14 +14086,15 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
         // extrusion so postprocessors cannot strip the exact start coordinate.
         gcode += "; ZAA_BEGIN layer=" + std::to_string(m_layer_index) + " role=" + zaa_role + "\n";
         const std::string start_comment = "move to first " + description + " point";
-        if (m_last_pos_defined && m_last_pos == path.first_point())
+        if (!m_pending_low_tower_z_restore &&
+            m_last_pos_defined && m_last_pos == path.first_point())
             gcode += m_writer.travel_to_z(zaa_machine_xyz.front().z(), start_comment, limitSpeed);
         else
             gcode += this->travel_to(path.first_point(), path.role(), start_comment, zaa_machine_xyz.front().z(), true);
         m_need_change_layer_lift_z = false;
 
         m_writer.add_object_change_labels(gcode);
-        gcode += this->unretract(limitSpeed);
+        gcode += this->unretract(limitSpeed, true);
         // Reconcile the first ZAA target at the formatter precision after lift preparation.
         gcode += m_writer.travel_to_z_exact(zaa_machine_xyz.front().z(), start_comment, limitSpeed);
         m_writer.config.apply(m_calib_config, true);
@@ -12698,6 +14111,9 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
                                                       m_config.change_extrusion_role_gcode.value, path_extruder_id, &config)
                      + "\n";
     }
+
+    if (floating_shell_slowdown)
+        gcode += "; Slow Down Start\n";
 
     // extrude arc or line
     if (m_enable_extrusion_role_markers) {
@@ -12798,6 +14214,51 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
         check_zaa_writer_ready();
 
 
+    // Begin on actual model infill, even if the purge override pass is empty.
+    const bool start_speed_candidate = (!m_config.enable_prime_tower.value || m_config.flush_into_infill.value) &&
+        (path.role() == erInternalInfill || (m_config.enable_prime_tower.value && path.role() == erSolidInfill)) &&
+        !path.is_force_no_extrusion() && m_infill_start_speed.active();
+    bool start_speed_marker_open = false;
+    const double e_volume = (M_PI / 4.) * std::pow(m_config.filament_diameter.get_at(path_extruder_id), 2);
+    auto emit_linear_infill = [&](const Vec3d& target, double dE, const std::string& comment,
+                                  bool xyz, bool exact) -> std::string {
+        auto emit = [&](const Vec3d& destination, double extrusion) {
+            if (exact)
+                return m_writer.extrude_to_xyz_exact(destination, extrusion, comment, path.is_force_no_extrusion());
+            if (xyz)
+                return m_writer.extrude_to_xyz(destination, extrusion, comment, path.is_force_no_extrusion());
+            return m_writer.extrude_to_xy(Vec2d(destination.x(), destination.y()), extrusion, comment, path.is_force_no_extrusion());
+        };
+        if (!start_speed_candidate || !m_infill_start_speed.active() || dE <= 0.)
+            return emit(target, dE);
+
+        const Vec3d start = m_writer.get_position();
+        const double distance = xyz ? (target - start).norm() : (target - start).head<2>().norm();
+        const double remaining_volume = m_infill_start_speed.remaining_volume();
+        const InfillStartSpeed::Segment segment = m_infill_start_speed.consume(dE * e_volume, distance, F / 60.);
+        if (segment.fraction <= 0.)
+            return emit(target, dE);
+
+        std::string result;
+        if (!start_speed_marker_open) {
+            result += "; INFILL_START_SPEED_BEGIN volume_mm3=" + std::to_string(remaining_volume) +
+                      " max_mm3_per_s=" + std::to_string(m_infill_start_speed.flow_limit()) + "\n";
+            start_speed_marker_open = true;
+        }
+        result += m_writer.set_speed(segment.speed * 60., "", cooling_marker_setspeed_comments);
+        const Vec3d split = segment.fraction == 1. ? target : Vec3d(start + segment.fraction * (target - start));
+        result += emit(split, dE * segment.fraction);
+        if (!m_infill_start_speed.active()) {
+            result += "; INFILL_START_SPEED_END\n";
+            start_speed_marker_open = false;
+        }
+        // Preserve all existing limits, including the overall skeleton slowdown.
+        result += m_writer.set_speed(F, "", cooling_marker_setspeed_comments);
+        if (segment.fraction < 1.)
+            result += emit(target, dE * (1. - segment.fraction));
+        return result;
+    };
+
     if (!variable_speed) {
         if (!zaa_active && (m_config.acceleration_limit_mess_enable
             || m_config.speed_limit_to_height_enable))
@@ -12845,16 +14306,13 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
                 const size_t segment_count = zaa_material_motion.segments.size();
                 for (size_t segment_index = 0; segment_index < segment_count; ++segment_index) {
                     const ZaaEmissionSegmentPlan &segment = zaa_material_motion.segments[segment_index];
-                    gcode += m_writer.extrude_to_xyz_exact(
-                        zaa_machine_xyz[segment.target_point_index],
-                        segment.dE,
-                        GCodeWriter::full_gcode_comment ? description : "",
-                        path.is_force_no_extrusion());
+                    gcode += emit_linear_infill(zaa_machine_xyz[segment.target_point_index], segment.dE,
+                        GCodeWriter::full_gcode_comment ? description : "", true, true);
                 }
 
             // BBS: use G1 if not enable arc fitting or has no arc fitting result or in spiral_mode mode or we are doing sloped extrusion
             // Attention: G2 and G3 is not supported in spiral_mode mode
-            } else if (!m_config.enable_arc_fitting || path.polyline.fitting_result.empty() || m_config.spiral_mode || sloped != nullptr) {
+            } else if (!m_config.enable_arc_fitting || path.polyline.fitting_result.empty() || m_config.spiral_mode || sloped != nullptr || start_speed_candidate) {
                 double path_length = 0.;
                 double total_length = sloped == nullptr ? 0. : path.polyline.length() * SCALING_FACTOR;
                 for (const Line& line : path.polyline.lines()) {
@@ -12874,19 +14332,16 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
                     }
                     if (sloped == nullptr) {
                         // Normal extrusion
-                        gcode += m_writer.extrude_to_xy(
-                            this->point_to_gcode(line.b),
-                            dE,
-                            GCodeWriter::full_gcode_comment ? tempDescription : "", path.is_force_no_extrusion());
+                        const Vec2d target = this->point_to_gcode(line.b);
+                        gcode += emit_linear_infill(Vec3d(target.x(), target.y(), m_writer.get_position().z()), dE,
+                            GCodeWriter::full_gcode_comment ? tempDescription : "", false, false);
                     } else {
                         // Sloped extrusion
                         const auto [z_ratio, e_ratio] = sloped->interpolate(path_length / total_length);
                         Vec2d dest2d = this->point_to_gcode(line.b);
                         Vec3d dest3d(dest2d(0), dest2d(1), get_sloped_z(z_ratio));
-                        gcode += m_writer.extrude_to_xyz(
-                            dest3d,
-                            dE * e_ratio,
-                            GCodeWriter::full_gcode_comment ? tempDescription : "", path.is_force_no_extrusion());
+                        gcode += emit_linear_infill(dest3d, dE * e_ratio,
+                            GCodeWriter::full_gcode_comment ? tempDescription : "", true, false);
                     }
                 }
             } else {
@@ -13077,10 +14532,14 @@ std::string GCode::_extrude(const ExtrusionPath &path_src, std::string descripti
 
         }
     }
+    if (start_speed_marker_open)
+        gcode += "; INFILL_START_SPEED_END remaining_volume_mm3=" + std::to_string(m_infill_start_speed.remaining_volume()) + "\n";
     if (m_enable_cooling_markers || zaa_active)
         gcode += ";_EXTRUDE_END\n";
     if (zaa_active)
         gcode += "; ZAA_END\n";
+    if (floating_shell_slowdown)
+        gcode += "; Slow Down End\n";
 
     if (path.role() != ExtrusionRole::erGapFill) {
       m_last_notgapfill_extrusion_role = path.role();
@@ -13098,7 +14557,8 @@ std::string GCode::extrusion_role_to_string_for_parser(const ExtrusionRole & rol
         case erExternalPerimeter: return "ExternalPerimeter";
         case erOverhangPerimeter: return "OverhangPerimeter";
         case erInternalInfill: return "InternalInfill";
-        case erSolidInfill: return "SolidInfill";
+        case erSolidInfill:
+        case erFloatingVerticalShell: return "SolidInfill";
         case erTopSolidInfill: return "TopSolidInfill";
         case erBottomSurface: return "BottomSurface";
         case erBridgeInfill:
@@ -13193,13 +14653,16 @@ std::string GCode::travel_to(const Point& point, ExtrusionRole role, std::string
         This is expressed in print coordinates, so it will need to be translated by
         this->origin in order to get G-code coordinates.  */
     Polyline travel { this->last_pos(), point };
+    const double previous_print_speed = m_writer.get_current_speed() / 60.;
 
     // check whether a straight travel move would need retraction
     LiftType lift_type = LiftType::SpiralLift;
     bool needs_retraction = this->needs_retraction(travel, role, lift_type);
+    const bool crossing_object = m_avoid_crossing_perimeters.used_external_mp_once();
+    const bool short_travel = travel.length() < scale_(EXTRUDER_CONFIG(retraction_minimum_travel));
     const bool suppress_skin_to_perimeter_retraction =
-        m_config.single_extruder_multi_material && !m_config.enable_prime_tower && m_wipe_tower == nullptr &&
-        m_last_extrusion_role == erSkinInfill && is_perimeter(role);
+        m_config.single_extruder_multi_material && !m_config.enable_prime_tower && (!m_wipe_tower || m_wipe_tower->tower_only()) &&
+        m_last_extrusion_role == erSkinInfill && is_perimeter(role) && !crossing_object && short_travel;
     if (suppress_skin_to_perimeter_retraction)
         needs_retraction = false;
     // check whether wipe could be disabled without causing visible stringing
@@ -13257,6 +14720,14 @@ std::string GCode::travel_to(const Point& point, ExtrusionRole role, std::string
         }
     }
     double limitSpeed = getLimitSpeed();
+    // Without a prime tower, internal travel may skip retraction but should not
+    // cross printed infill faster than the preceding extrusion.
+    if (!m_config.enable_prime_tower.value && !needs_retraction && !crossing_object && m_writer.is_current_position_clear() &&
+        !is_perimeter(role) && m_config.reduce_infill_retraction && m_layer != nullptr &&
+        m_config.sparse_infill_density.value > 0 && previous_print_speed > 0. &&
+        m_retract_when_crossing_perimeters.travel_inside_internal_regions(*m_layer, travel)) {
+        limitSpeed = limitSpeed > 0. ? std::min(limitSpeed, previous_print_speed) : previous_print_speed;
+    }
 
     // if a retraction would be needed, try to use reduce_crossing_wall to plan a
     // multi-hop travel path inside the configuration space
@@ -13302,6 +14773,20 @@ std::string GCode::travel_to(const Point& point, ExtrusionRole role, std::string
         // Reset the wipe path when traveling, so one would not wipe along an old path.
         m_wipe.reset_path();
         m_solid_skeleton_tail_wipe_pending = false;
+    }
+
+    // Retraction (including its wipe and remaining E retract) is now complete.
+    // Also consume the wait when this departure does not need retraction.
+    gcode += take_pending_temperature_wait_after_tower();
+
+    if (m_pending_low_tower_z_restore) {
+        m_pending_low_tower_z_restore = false;
+        if (m_config.wipe_tower_no_sparse_layers &&
+            GCodeFormatter::quantize_xyzf(m_writer.get_position().z()) <
+                GCodeFormatter::quantize_xyzf(m_nominal_z)) {
+            gcode += m_writer.travel_to_z(
+                m_nominal_z, "Restore model layer Z after low wipe tower.", limitSpeed);
+        }
     }
 
     // if needed, write the gcode_label_objects_end then gcode_label_objects_start
@@ -13660,6 +15145,51 @@ static void sync_writer_extruder_retraction_after_custom_gcode(GCodeWriter& writ
 
 static Vec3d position_after_custom_gcode(const std::string& gcode, Vec3d position, const Vec2d& xy_offset = Vec2d::Zero());
 
+std::string GCode::take_pending_temperature_wait_after_tower()
+{
+    std::string gcode;
+    gcode.swap(m_pending_temperature_wait_after_tower);
+    return gcode;
+}
+
+std::string GCode::unretract(const double limitSpeed)
+{
+    return unretract(limitSpeed, false);
+}
+
+std::string GCode::unretract(const double limitSpeed, bool model_entry)
+{
+    // A path may start at the current position and skip travel_to().
+    std::string gcode = take_pending_temperature_wait_after_tower();
+    gcode += m_writer.unlift(limitSpeed);
+    if (model_entry && m_model_time_flush) {
+        if (m_model_time_flush_id < 0 || m_writer.extruder() == nullptr || m_writer.extruder()->id() != m_model_time_flush->next_tool)
+            throw Slic3r::RuntimeError("Incomplete no-tower timed change entry.\n");
+        const Vec3d position = m_writer.preview_extrude_to_xyz_exact(m_writer.get_position());
+        gcode += ";TIME_FLUSH_MODEL_END: " + std::to_string(m_model_time_flush_id) + " " +
+            float_to_string_decimal_point(position.x()) + " " + float_to_string_decimal_point(position.y()) + " " +
+            float_to_string_decimal_point(position.z()) + " " + float_to_string_decimal_point(GCodeFormatter::quantize_e(m_writer.extruder()->position())) + "\n";
+        m_model_time_flush.reset();
+        m_model_time_flush_id = -1;
+    }
+    if (model_entry && m_no_tower_idle_change) {
+        gcode += ";NO_TOWER_IDLE_WIPE_BEGIN\n";
+        m_no_tower_idle_change.reset();
+    }
+    gcode += m_writer.unretract();
+    return gcode;
+}
+
+std::string GCode::wait_for_temperature_before_model() const
+{
+    if (!m_ooze_prevention.enable || !m_config.wait_for_temperature_after_toolchange.value ||
+        !creality::is_creality_k3_printer_from_string(m_config.printer_model.value) || m_writer.extruder() == nullptr)
+        return "";
+
+    // Ooze prevention is the master switch; standby temperatures and preheat time do not gate this wait.
+    return m_ooze_prevention.temperature_wait(*this);
+}
+
 std::string GCode::restore_motion_limits_after_toolchange()
 {
     // T macros, slicer-generated flushing scripts and filament start scripts may change limits
@@ -13690,6 +15220,14 @@ std::string GCode::restore_motion_limits_after_toolchange()
     return m_writer.set_accel_and_jerk(acceleration, jerk, true);
 }
 
+void GCode::reset_infill_start_speed(unsigned int extruder_id)
+{
+    const bool changing = m_writer.extruder() != nullptr && m_writer.extruder()->id() != extruder_id;
+    m_infill_start_speed.reset(changing ? m_config.filament_pre_flush_volume.get_at(extruder_id) : 0.,
+                               m_config.filament_max_volumetric_speed.get_at(extruder_id),
+                               m_config.filament_pre_flush_speed_ratio.get_at(extruder_id));
+}
+
 std::string GCode::set_extruder_new(unsigned int extruder_id,
                                     double       print_z,
                                     float        trc_wipe_volume,
@@ -13697,13 +15235,18 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
                                     float        wipe_pos_y,
                                     float        max_wipe_x,
                                     float        max_wipe_y,
+                                    const Vec2f& tool_change_pos_on_plate,
                                     bool         by_object,
                                     bool         change_tool,
                                     const FilamentChangeTopology* filament_change_topology,
-                                    float        wipe_tower_tail_flush_length)
+                                    float        wipe_tower_tail_flush_length,
+                                    const std::vector<std::pair<Vec2f, Vec2f>>& outer_wall_wipe_segments)
 {
+    m_last_time_flush_toolchange = -1;
     if (!m_writer.need_toolchange(extruder_id))
         return "";
+
+    reset_infill_start_speed(extruder_id);
 
     // if we are running a single-extruder setup, just set the extruder and return nothing
     if (!m_writer.multiple_extruders) {
@@ -13785,7 +15328,7 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
     if (abs(print_z) < EPSILON)
         new_filament_temp = m_config.nozzle_temperature_initial_layer.get_at(extruder_id);
 
-    Vec3d nozzle_pos = m_writer.get_position();
+    Vec3d nozzle_pos = m_writer.get_position_on_plate();
     float old_retract_length, old_retract_length_toolchange, wipe_volume;
     int   old_filament_temp, old_filament_e_feedrate;
 
@@ -13805,7 +15348,7 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
         old_retract_length_toolchange = m_config.retract_length_toolchange.get_at(previous_extruder_id);
         old_filament_temp             = this->on_first_layer() ? m_config.nozzle_temperature_initial_layer.get_at(previous_extruder_id) :
                                                                  m_config.nozzle_temperature.get_at(previous_extruder_id);
-        if (!m_config.purge_in_prime_tower || is_BBL_Printer()) {
+        if (!m_config.enable_prime_tower || !m_config.purge_in_prime_tower || is_BBL_Printer()) {
             //wipe_volume = flush_matrix[previous_extruder_id * number_of_extruders + extruder_id];
             //wipe_volume *= m_config.flush_multiplier;
             wipe_volume = trc_wipe_volume;
@@ -13836,6 +15379,12 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
     {
         wipe_volume = 1500;
     }*/
+    // Packing already removed this volume from the tower's purge budget.
+    // Restore it before segmentation: the pending skeleton consumes it once
+    // below, and the fixed serpentine is deducted separately from the tail.
+    if (m_flush_into_skeleton_packing_mode_active && m_pending_skeleton_flush_gcode_generator &&
+        m_pending_skeleton_flush_generator_volume > EPSILON)
+        wipe_volume += m_pending_skeleton_flush_generator_volume;
     float wipe_length = wipe_volume / filament_area;
 
     int new_filament_e_feedrate = (int) (60.0 * m_config.filament_max_volumetric_speed.get_at(extruder_id) / filament_area);
@@ -13904,8 +15453,8 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
     dyn_config.set_key_value("new_retract_length_toolchange", new ConfigOptionFloat(new_retract_length_toolchange));
     dyn_config.set_key_value("old_filament_temp", new ConfigOptionInt(old_filament_temp));
     dyn_config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
-    dyn_config.set_key_value("x_after_toolchange", new ConfigOptionFloat(nozzle_pos(0)));
-    dyn_config.set_key_value("y_after_toolchange", new ConfigOptionFloat(nozzle_pos(1)));
+    dyn_config.set_key_value("x_after_toolchange", new ConfigOptionFloat(tool_change_pos_on_plate(0)));
+    dyn_config.set_key_value("y_after_toolchange", new ConfigOptionFloat(tool_change_pos_on_plate(1)));
     dyn_config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
     dyn_config.set_key_value("first_flush_volume", new ConfigOptionFloat(wipe_length / 2.f));
     dyn_config.set_key_value("second_flush_volume", new ConfigOptionFloat(wipe_length / 2.f));
@@ -13954,18 +15503,19 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
     const bool has_pending_skeleton_flush =
         m_pending_skeleton_flush_gcode_generator && m_pending_skeleton_flush_generator_volume > EPSILON;
     std::vector<float> cal_length;
+    const bool complete_no_wipe_tower_skeleton_flush =
+        has_pending_skeleton_flush && m_no_wipe_tower_no_purge_mode_active &&
+        m_pending_skeleton_flush_generator_volume + 0.01f >= wipe_volume;
     const bool initializes_target_nozzle = filament_change_topology &&
                                            filament_change_topology->requires_initialization_flush;
     if (initializes_target_nozzle) {
-        // Match the three 90 mm purge segments used by the K2 Plus-style first-load
-        // sequence. This is a per-print first use, not an assertion that the nozzle
-        // was physically empty before the print started.
         cal_length.assign(3, 90.f);
-    } else if (wipe_length > 0) {
+    } else if (wipe_length > 0 && !complete_no_wipe_tower_skeleton_flush) {
         cal_flush_list(wipe_length, cal_length, fig);
     }
     std::vector<float> two_stage_flush_lengths{wipe_length / 2.f, wipe_length / 2.f};
-    if (!initializes_target_nozzle && has_pending_skeleton_flush) {
+    if (!initializes_target_nozzle && has_pending_skeleton_flush &&
+        !m_no_wipe_tower_no_purge_mode_active && !cal_length.empty()) {
         const float skeleton_flush_length = std::max(0.f, m_pending_skeleton_flush_generator_volume) / filament_area;
         if (!cal_length.empty())
             consume_flush_lengths(cal_length, skeleton_flush_length);
@@ -13996,12 +15546,44 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
         dyn_config.set_key_value(key_value, new ConfigOptionFloat(0.f));
     }
     // Process the custom change_filament_gcode.
-    const std::string& change_filament_gcode = m_config.change_filament_gcode.value;
+    std::string change_filament_gcode = m_config.change_filament_gcode.value;
+    // Adapt only the legacy default CFS-C XY command, including projects saved in old 3MF files.
+    // Leave the configured tower width, other expressions and saved template untouched.
+    static const std::regex legacy_tower_xy(
+        R"((^|\n)([ \t]*G[01][ \t]+)X[ \t]*\{\s*wipe_tower_outer_wall_x\s*-\s*prime_tower_width\s*\*\s*wipe_tower_random_num\s*\}[ \t]+Y[ \t]*\{\s*wipe_tower_outer_wall_y\s*\+\s*0\.1\s*\})");
+    if (std::regex_search(change_filament_gcode, legacy_tower_xy)) {
+        float total_length = 0.f;
+        for (const auto& segment : outer_wall_wipe_segments) {
+            if (!segment.first.allFinite() || !segment.second.allFinite())
+                throw SlicingError(_u8L("Invalid wipe tower wall coordinates for filament change."));
+            total_length += (segment.second - segment.first).norm();
+        }
+        if (!std::isfinite(total_length) || total_length <= EPSILON)
+            throw SlicingError(_u8L("No valid wipe tower wall segment is available for filament change."));
+        float distance = float(num / 80.0) * total_length;
+        Vec2f position = outer_wall_wipe_segments.back().second;
+        for (const auto& segment : outer_wall_wipe_segments) {
+            const float length = (segment.second - segment.first).norm();
+            if (length <= EPSILON)
+                continue;
+            if (distance <= length) {
+                position = segment.first + std::clamp(distance / length, 0.f, 1.f) * (segment.second - segment.first);
+                break;
+            }
+            distance -= length;
+        }
+        const std::string xy = "$1$2X" + Slic3r::float_to_string_decimal_point(position.x(), 3) +
+                               " Y" + Slic3r::float_to_string_decimal_point(position.y(), 3);
+        change_filament_gcode = std::regex_replace(change_filament_gcode, legacy_tower_xy, xy);
+    }
     std::string        toolchange_gcode_parsed;
+    std::shared_ptr<TimeFlushToolchange> time_flush_toolchange;
+    size_t time_flush_body_begin = 0, time_flush_body_end = 0;
     bool               toolchange_gcode_changes_tool = false;
     const bool         flush_into_skeleton_toolchange = has_pending_skeleton_flush;
     const bool         has_remaining_outside_flush = flush_into_skeleton_toolchange && remaining_flush_segments.has_outside_flush();
     bool               skeleton_flush_toolchange_registered = false;
+    const bool defer_packing_wipe_wall = m_flush_into_skeleton_packing_mode_active && has_pending_skeleton_flush;
     std::string        skeleton_flush_wipe_wall_restore_fan_gcode;
     auto emit_pending_skeleton_flush_wipe_wall = [&]() -> std::string {
         if (!m_pending_skeleton_flush_wipe_wall_box_valid)
@@ -14328,8 +15910,25 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
         dyn_config.set_key_value("flush_into_solid_skeleton", new ConfigOptionBool(solid_skeleton_toolchange));
         dyn_config.set_key_value("flush_into_skeleton", new ConfigOptionBool(flush_into_skeleton_toolchange));
 
+        if (m_time_flush_toolchanges && m_time_flush_layer_safe && m_time_flush_uses_tower &&
+            m_writer.extruder() != nullptr && !has_pending_skeleton_flush) {
+            auto& ppi = m_placeholder_parser_integration;
+            ppi.update_from_gcodewriter(m_writer);
+            time_flush_toolchange = std::make_shared<TimeFlushToolchange>();
+            time_flush_toolchange->parser = ppi.parser;
+            time_flush_toolchange->inputs = dyn_config;
+            time_flush_toolchange->outputs = ppi.output_config;
+            time_flush_toolchange->context = ppi.context;
+            time_flush_toolchange->change_template = change_filament_gcode;
+            time_flush_toolchange->next_tool = extruder_id;
+            time_flush_body_begin = gcode.size();
+        }
         toolchange_gcode_parsed = placeholder_parser_process("change_filament_gcode", change_filament_gcode, extruder_id, &dyn_config);
         check_add_eol(toolchange_gcode_parsed);
+        // Count one visit per external purge, regardless of segment count.
+        if (m_no_wipe_tower_no_purge_mode_active && remaining_flush_segments.has_outside_flush() &&
+            !toolchange_gcode_parsed.empty())
+            ++m_no_wipe_tower_external_flush_count;
         toolchange_gcode_changes_tool = custom_gcode_changes_tool(toolchange_gcode_parsed, m_writer.toolchange_prefix(), extruder_id);
 
         // if (!m_config.single_extruder_multi_material && m_placeholder_parser_integration.num_extruders > 1 && m_powerPos != Vec2d::Zero()) {
@@ -14401,7 +16000,8 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
                 m_writer.set_current_position_clear(false);
                 if (previous_extruder_id >= 0)
                     gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Skeleton_Flush_Preview_Start) + std::to_string(previous_extruder_id) + "\n";
-                gcode += emit_pending_skeleton_flush_wipe_wall();
+                if (!defer_packing_wipe_wall)
+                    gcode += emit_pending_skeleton_flush_wipe_wall();
                 gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Wipe_Tower_End) + "\n";
 
                 gcode += m_pending_skeleton_flush_gcode_generator();
@@ -14474,7 +16074,8 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
             m_writer.set_current_position_clear(false);
             if (previous_extruder_id >= 0)
                 gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Skeleton_Flush_Preview_Start) + std::to_string(previous_extruder_id) + "\n";
-            gcode += emit_pending_skeleton_flush_wipe_wall();
+            if (!defer_packing_wipe_wall)
+                gcode += emit_pending_skeleton_flush_wipe_wall();
             gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Wipe_Tower_End) + "\n";
             gcode += m_pending_skeleton_flush_gcode_generator();
             if (previous_extruder_id >= 0)
@@ -14490,6 +16091,18 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
         }
     }
 
+    if (defer_packing_wipe_wall) {
+        // Keep even the tower's border behind the model skeleton and residual
+        // external purge. The serpentine follows when the tower result resumes.
+        if (skeleton_flush_toolchange_registered && has_remaining_outside_flush) {
+            m_writer.set_position(position_after_custom_gcode(toolchange_gcode_parsed, m_writer.get_position(),
+                                                              m_writer.get_xy_offset().cast<double>()));
+            m_writer.sync_lifted_to_nominal_z(m_nominal_z);
+        }
+        gcode += emit_pending_skeleton_flush_wipe_wall();
+    }
+
+    time_flush_body_end = gcode.size();
     bool bchange = m_writer.need_toolchange(extruder_id);
 
     // Set the temperature if the wipe tower didn't (not needed for non-single extruder MM)
@@ -14546,6 +16159,12 @@ std::string GCode::set_extruder_new(unsigned int extruder_id,
     m_pending_skeleton_flush_wipe_wall_start_pos_valid = false;
     m_pending_skeleton_flush_wipe_wall_approach_pos_valid = false;
     gcode += restore_motion_limits_after_toolchange();
+    if (time_flush_toolchange) {
+        time_flush_toolchange->prefix = gcode.substr(0, time_flush_body_begin);
+        time_flush_toolchange->suffix = gcode.substr(time_flush_body_end);
+        time_flush_toolchange->expected_e = m_writer.extruder()->position();
+        m_last_time_flush_toolchange = int(m_time_flush_toolchanges->add(std::move(time_flush_toolchange)));
+    }
     return gcode;
 }
 
@@ -14852,6 +16471,8 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
 
     float wipe_volume = flush_matrix[old_extruder_id * number_of_extruders + new_extruder_id];
     wipe_volume *= m_config.flush_multiplier;
+    if (m_no_tower_thermal_purge_print)
+        wipe_volume = std::max(wipe_volume, m_no_tower_thermal_purge_print->no_tower_thermal_purge_volume(print_z, old_extruder_id, new_extruder_id));
     if (wipe_volume <= EPSILON)
         return "";
 
@@ -14864,10 +16485,12 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
     fig.box_need_clean_length     = std::max(1, m_config.flush_box_need_clean_length.value);
     fig.box_need_clean_length_max = std::max(1, m_config.flush_box_need_clean_length_max.value);
 
+    const bool complete_no_wipe_tower_skeleton_flush =
+        m_no_wipe_tower_no_purge_mode_active && skeleton_flush_volume + 0.01f >= wipe_volume;
     std::vector<float> cal_length;
-    if (wipe_length > 0)
+    if (wipe_length > 0 && !complete_no_wipe_tower_skeleton_flush)
         cal_flush_list(wipe_length, cal_length, fig);
-    if (!cal_length.empty())
+    if (!m_no_wipe_tower_no_purge_mode_active && !cal_length.empty())
         consume_flush_lengths(cal_length, skeleton_flush_length);
 
     const RemainingFlushSegments remaining_flush_segments = normalize_remaining_flush_segments(cal_length);
@@ -14890,7 +16513,7 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
     int new_filament_e_feedrate = int(60.0 * m_config.filament_max_volumetric_speed.get_at(new_extruder_id) / filament_area);
     new_filament_e_feedrate = new_filament_e_feedrate == 0 ? 100 : new_filament_e_feedrate;
 
-    Vec3d nozzle_pos = m_writer.get_position();
+    Vec3d nozzle_pos = m_writer.get_position_on_plate();
     DynamicConfig dyn_config;
     dyn_config.set_key_value("previous_extruder", new ConfigOptionInt((int)old_extruder_id));
     dyn_config.set_key_value("next_extruder", new ConfigOptionInt((int)new_extruder_id));
@@ -14989,7 +16612,8 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
         }
     }
     m_wipe.reset_path();
-    std::string gcode = this->retract(true, false);
+    std::string gcode = record_no_tower_idle_change(new_extruder_id, print_z);
+    gcode += this->retract(true, false);
 
     const std::string& filament_end_gcode = m_config.filament_end_gcode.get_at(old_extruder_id);
     if (!filament_end_gcode.empty()) {
@@ -15007,6 +16631,7 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
 
     const bool prefix_changes_tool = custom_gcode_changes_tool(prefix, m_writer.toolchange_prefix(), new_extruder_id);
     gcode += prefix;
+    reset_infill_start_speed(new_extruder_id);
     std::string toolchange_command = m_writer.toolchange(new_extruder_id, !prefix_changes_tool);
     if (!prefix_changes_tool)
         gcode += toolchange_command;
@@ -15024,6 +16649,8 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
 
     ++m_toolchange_count;
     m_pending_skeleton_flush_toolchange = true;
+    if (m_no_wipe_tower_no_purge_mode_active && has_remaining_outside_flush && !parsed.empty())
+        ++m_no_wipe_tower_external_flush_count;
     m_pending_skeleton_flush_old_extruder = old_extruder_id;
     m_pending_skeleton_flush_new_extruder = new_extruder_id;
     m_pending_skeleton_flush_toolchange_gcode.clear();
@@ -15103,6 +16730,8 @@ std::string GCode::finish_pending_skeleton_flush_toolchange(unsigned int extrude
     if (m_config.enable_pressure_advance.get_at(extruder_id))
         gcode += m_writer.set_pressure_advance(m_config.pressure_advance.get_at(extruder_id));
 
+    gcode += wait_for_temperature_before_model();
+
     m_pending_skeleton_flush_old_extruder = (unsigned int)-1;
     m_pending_skeleton_flush_new_extruder = (unsigned int)-1;
     m_pending_skeleton_flush_toolchange_gcode.clear();
@@ -15111,13 +16740,16 @@ std::string GCode::finish_pending_skeleton_flush_toolchange(unsigned int extrude
     return gcode;
 }
 
-std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool by_object, bool change_tool, bool run_change_filament_gcode)
+std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool by_object, bool change_tool, bool run_change_filament_gcode,
+                                const Vec2f* tool_change_pos_on_plate)
 {
     if (m_pending_skeleton_flush_toolchange && extruder_id == m_pending_skeleton_flush_new_extruder)
         return finish_pending_skeleton_flush_toolchange(extruder_id, print_z, by_object, change_tool);
 
     if (!m_writer.need_toolchange(extruder_id))
         return "";
+
+    reset_infill_start_speed(extruder_id);
 
     // if we are running a single-extruder setup, just set the extruder and return nothing
     if (!m_writer.multiple_extruders) {
@@ -15153,11 +16785,20 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
         return gcode;
     }
 
+    const bool has_previous_extruder = m_writer.extruder() != nullptr;
+    const std::string time_flush_begin = change_tool ? begin_model_time_flush(extruder_id, print_z) : std::string();
+
     // BBS. Should be placed before retract.
     m_toolchange_count++;
 
     // prepend retraction on the current extruder
-    std::string gcode = this->retract(true, false);
+    std::string gcode = time_flush_begin;
+    gcode += this->retract(true, false);
+    if (m_model_time_flush) gcode += ";TIME_FLUSH_MODEL_CHANGE_BEGIN\n";
+    const size_t time_flush_prefix = gcode.size();
+    const double preparation_retracted = m_writer.extruder() != nullptr ? m_writer.extruder()->retracted() : 0.;
+    const double preparation_e = m_writer.extruder() != nullptr ? m_writer.extruder()->position() : 0.;
+    size_t time_flush_body = 0;
 
     // Always reset the extrusion path, even if the tool change retract is set to zero.
     m_wipe.reset_path();
@@ -15196,7 +16837,10 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
     if (abs(print_z) < EPSILON)
         new_filament_temp = m_config.nozzle_temperature_initial_layer.get_at(extruder_id);
 
-    Vec3d nozzle_pos = m_writer.get_position();
+    Vec3d nozzle_pos = m_writer.get_position_on_plate();
+    Vec2f custom_tool_change_pos(float(nozzle_pos(0)), float(nozzle_pos(1)));
+    if (tool_change_pos_on_plate != nullptr)
+        custom_tool_change_pos = *tool_change_pos_on_plate;
     float old_retract_length, old_retract_length_toolchange, wipe_volume;
     int old_filament_temp, old_filament_e_feedrate;
 
@@ -15243,7 +16887,9 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
         wipe_volume = 0.f;
         old_filament_e_feedrate = 200;
     }
-    // In custom-GCode purge mode, keep matrix-derived wipe_volume so flush_length placeholders are populated.
+    if (m_no_tower_thermal_purge_print && previous_extruder_id >= 0)
+        wipe_volume = std::max(wipe_volume, m_no_tower_thermal_purge_print->no_tower_thermal_purge_volume(print_z, previous_extruder_id, extruder_id));
+    // In custom-GCode purge mode, keep the requested wipe_volume for the flush_length placeholders.
 #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
     const unsigned int cut_retraction_extruder_id = previous_extruder_id >= 0 ? (unsigned int)previous_extruder_id : extruder_id;
     const float effective_cut_retraction_distance = this->effective_retraction_distance_when_cut(cut_retraction_extruder_id);
@@ -15283,8 +16929,8 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
     dyn_config.set_key_value("new_retract_length_toolchange", new ConfigOptionFloat(new_retract_length_toolchange));
     dyn_config.set_key_value("old_filament_temp", new ConfigOptionInt(old_filament_temp));
     dyn_config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
-    dyn_config.set_key_value("x_after_toolchange", new ConfigOptionFloat(nozzle_pos(0)));
-    dyn_config.set_key_value("y_after_toolchange", new ConfigOptionFloat(nozzle_pos(1)));
+    dyn_config.set_key_value("x_after_toolchange", new ConfigOptionFloat(custom_tool_change_pos(0)));
+    dyn_config.set_key_value("y_after_toolchange", new ConfigOptionFloat(custom_tool_change_pos(1)));
     dyn_config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
     dyn_config.set_key_value("first_flush_volume", new ConfigOptionFloat(wipe_length / 2.f));
     dyn_config.set_key_value("second_flush_volume", new ConfigOptionFloat(wipe_length / 2.f));
@@ -15363,12 +17009,31 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
             solid_skeleton_toolchange || m_config.multicolor_method.value));
         dyn_config.set_key_value("flush_into_solid_skeleton", new ConfigOptionBool(solid_skeleton_toolchange));
 
+        if (m_model_time_flush) {
+            auto& ppi = m_placeholder_parser_integration;
+            ppi.update_from_gcodewriter(m_writer);
+            m_model_time_flush->parser = ppi.parser;
+            m_model_time_flush->inputs = dyn_config;
+            m_model_time_flush->outputs = ppi.output_config;
+            m_model_time_flush->context = ppi.context;
+            m_model_time_flush->change_template = change_filament_gcode;
+            m_model_time_flush->preparation_retract = std::max(0., preparation_retracted - m_model_time_flush->preparation_retract);
+            m_model_time_flush->preparation_e = GCodeFormatter::quantize_e(preparation_e);
+            time_flush_body = gcode.size();
+        }
         std::string parsed_change_filament_gcode = placeholder_parser_process("change_filament_gcode", change_filament_gcode, extruder_id, &dyn_config);
         check_add_eol(parsed_change_filament_gcode);
 
         if (run_change_filament_gcode) {
+            // In-model handoffs use the other branch and do not leave for purge.
+            if (m_no_wipe_tower_no_purge_mode_active && !parsed_change_filament_gcode.empty() &&
+                std::any_of(cal_length.begin(), cal_length.end(), [](float length) { return length > 1.f; }))
+                ++m_no_wipe_tower_external_flush_count;
             toolchange_gcode_parsed = parsed_change_filament_gcode;
             toolchange_gcode_changes_tool = custom_gcode_changes_tool(toolchange_gcode_parsed, m_writer.toolchange_prefix(), extruder_id);
+
+            const double z_before_custom_gcode = m_writer.get_position().z();
+            const double nominal_z_before_custom_gcode = z_before_custom_gcode - m_writer.get_zhop();
 
             //if (!m_config.single_extruder_multi_material && m_placeholder_parser_integration.num_extruders > 1 && m_powerPos != Vec2d::Zero()) {
             //    gcode += m_writer.travel_to_xy(m_powerPos);
@@ -15378,7 +17043,11 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
             //    gcode += m_writer.travel_to_xy(Vec2d::Zero());
             //}
 
+            // Keep automatic cooling and fan look-ahead outside the complete custom
+            // toolchange operation, including its final wipe and spring return.
+            gcode += ";_CUSTOM_FAN_CONTROL_BEGIN\n";
             gcode += toolchange_gcode_parsed;
+            gcode += ";_CUSTOM_FAN_CONTROL_END\n";
 
             //BBS
             {
@@ -15392,6 +17061,12 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
                     Vec3d pos = m_writer.get_position();
                     pos(2) = temp_z_after_tool_change;
                     m_writer.set_position(pos);
+
+                    // Custom no-prime-tower G-code may have already performed the pending Z-hop.
+                    // Reconcile the lift state so the next travel does not add the same Z-hop again.
+                    if (!m_config.enable_prime_tower &&
+                        temp_z_after_tool_change > z_before_custom_gcode + EPSILON)
+                        m_writer.sync_lifted_to_nominal_z(nominal_z_before_custom_gcode);
                 }
             }
         } else {
@@ -15427,7 +17102,8 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
 
 
 
-   bool bchange = m_writer.need_toolchange(extruder_id);
+    const size_t time_flush_tail = gcode.size();
+    bool bchange = m_writer.need_toolchange(extruder_id);
 
     // Set the temperature if the wipe tower didn't (not needed for non-single extruder MM)
     if (m_config.single_extruder_multi_material && !m_config.enable_prime_tower) {
@@ -15479,6 +17155,16 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
     }
 
     gcode += restore_motion_limits_after_toolchange();
+    if (has_previous_extruder)
+        gcode += wait_for_temperature_before_model();
+    if (m_model_time_flush) {
+        if (m_model_time_flush->change_template.empty() || m_model_time_flush_id >= 0)
+            throw Slic3r::RuntimeError("Missing no-tower timed change template.\n");
+        m_model_time_flush->prefix = gcode.substr(time_flush_prefix, time_flush_body - time_flush_prefix);
+        m_model_time_flush->suffix = gcode.substr(time_flush_tail);
+        m_model_time_flush_id = int(m_time_flush_toolchanges->add(m_model_time_flush));
+        gcode += ";TIME_FLUSH_MODEL_CHANGE_END\n";
+    }
     return gcode;
 }
 
@@ -15556,6 +17242,14 @@ std::string GCode::set_object_info(Print *print) {
                 auto center    = print->translate_to_print_space(Vec2d(bbox.center().x(), bbox.center().y()));
                 auto inst_name = get_instance_name(object, inst);
                 if (gflavor == gcfKlipper) {
+                    if (inst.model_instance != nullptr) {
+                        // Creality: register the instance id/name for the EXCLUDE_OBJECT_ID_BLOCK trailing block.
+                        // END_POS/END_OFFSET are collected later by GCodeProcessor (analysis and post-process passes).
+                        ExcludeObjectEndInfo end_info;
+                        end_info.name = inst_name;
+                        end_info.id   = static_cast<int>(inst.model_instance->get_labeled_id());
+                        m_exclude_object_end_infos.push_back(std::move(end_info));
+                    }
                     gcode << "EXCLUDE_OBJECT_DEFINE NAME=" << inst_name << " CENTER=" << center.x() << "," << center.y()
                           << " POLYGON=" << polygon_to_string(inst.get_convex_hull_2d(), print,true,false) << "\n";
                 } else if (gflavor == gcfMarlinLegacy || gflavor == gcfMarlinFirmware || gflavor == gcfRepRapFirmware) {
@@ -15634,7 +17328,8 @@ const std::vector<GCode::ObjectByExtruder::Island::Region>& GCode::ObjectByExtru
             if (wiping_entities) {
                 for (unsigned int i = 0; i < overrides.size(); ++ i) {
                     const WipingExtrusions::ExtruderPerCopy *this_override = overrides[i];
-                    const bool skeleton_flush = entities[i]->role() == erInternalInfill;
+                    const bool skeleton_flush = entities[i]->role() == erInternalInfill ||
+                        (entities[i]->role() == erSkinInfill && !entities[i]->can_sort());
                     if (this_override != nullptr && (*this_override)[copy] == int(extruder) && !skeleton_flush)
                         target_eec.emplace_back(entities[i]);
                 }
@@ -15642,7 +17337,8 @@ const std::vector<GCode::ObjectByExtruder::Island::Region>& GCode::ObjectByExtru
                 unsigned int i = 0;
                 for (; i < overrides.size(); ++ i) {
                     const WipingExtrusions::ExtruderPerCopy *this_override = overrides[i];
-                    const bool skeleton_flush = entities[i]->role() == erInternalInfill;
+                    const bool skeleton_flush = entities[i]->role() == erInternalInfill ||
+                        (entities[i]->role() == erSkinInfill && !entities[i]->can_sort());
                     if (this_override == nullptr || (*this_override)[copy] == -int(extruder)-1 ||
                         (skeleton_flush && (*this_override)[copy] == int(extruder)))
                         target_eec.emplace_back(entities[i]);

@@ -6,7 +6,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Slic3rPE\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-09-20 21:25+0800\n"
+"POT-Creation-Date: 2026-10-30 16:28+0800\n"
 "PO-Revision-Date: 2025-12-01 10:21+0800\n"
 "Last-Translator: SoftFever <softfeverever@gmail.com>\n"
 "Language-Team: \n"
@@ -1938,7 +1938,7 @@ msgid "Busy"
 msgstr "忙碌"
 
 msgid "Cool Plate"
-msgstr "低温打印热床"
+msgstr "低温增稳平台板"
 
 msgid "PLA Plate"
 msgstr "PLA打印板"
@@ -2378,6 +2378,52 @@ msgstr "已完成"
 
 msgid "No step selected"
 msgstr "未选择步骤"
+
+#, boost-format
+msgid "Set \"%1%\" to 0 (disabled)"
+msgstr "将“%1%”设为 0（关闭）"
+
+msgid "Extrusion rate smoothing"
+msgstr "平滑挤出率"
+
+#, boost-format
+msgid "Uncheck \"%1%\""
+msgstr "取消勾选“%1%”"
+
+msgid "Smooth speed discontinuity area (Beta)"
+msgstr "平滑速度不连续区域（实验）"
+
+msgid "Arc fitting"
+msgstr "圆弧拟合"
+
+#, boost-format
+msgid "Enabling \"%1%\" conflicts with the following active settings."
+msgstr "启用“%1%”与以下当前设置冲突。"
+
+msgid ""
+"To keep the feature you just enabled, Creality Print will make the following "
+"changes:"
+msgstr "为保留本次启用的功能，Creality Print 将进行以下调整："
+
+msgid "Apply these changes?"
+msgstr "是否应用这些更改？"
+
+msgid ""
+"The loaded configuration enables arc fitting together with incompatible "
+"smoothing settings.\n"
+"\n"
+"Choose Yes to keep arc fitting and turn off the settings listed below. "
+"Choose No to keep those settings and turn off arc fitting."
+msgstr ""
+"加载的配置同时启用了圆弧拟合和与其冲突的平滑设置。\n"
+"\n"
+"选择“是”将保留圆弧拟合，并关闭下列设置；选择“否”将保留下列设置，并关闭圆弧拟"
+"合。"
+
+msgid ""
+"Arc fitting and extrusion rate smoothing cannot be enabled at the same time. "
+"Arc fitting has been turned off."
+msgstr "圆弧拟合与平滑挤出率不能同时开启。已关闭圆弧拟合，保留平滑挤出率。"
 
 msgid ""
 "The recommended minimum temperature is less than 190 degree or the "
@@ -5175,6 +5221,12 @@ msgstr "纹理导入警告"
 msgid "Load these files as a single object with multiple parts?\n"
 msgstr "将这些文件加载为一个多零件对象？\n"
 
+msgid "Disable Auto-Drop to preserve Z positioning?"
+msgstr "禁用自动落板以保留 Z 轴定位？"
+
+msgid "Object with floating parts was detected"
+msgstr "检测到含有悬空零件的对象"
+
 msgid "Object with multiple parts was detected"
 msgstr "检测到多零件对象"
 
@@ -5420,6 +5472,11 @@ msgid ""
 "import it."
 msgstr "导入到Creality Print失败。请下载文件并手动导入。"
 
+msgid ""
+"The V-shape calibration pattern does not fit in the printable area. Please "
+"reduce the PA range or increase the PA step."
+msgstr "V 形校准图案超出可打印区域。请缩小 PA 范围或增大 PA 步长。"
+
 msgid "Import SLA archive"
 msgstr "导入 SLA 存档"
 
@@ -5607,11 +5664,22 @@ msgid "Mixed color sublayer"
 msgstr "混色子层"
 
 #, boost-format
+msgid "Disable \"%1%\""
+msgstr "关闭“%1%”"
+
+#, boost-format
 msgid "Disable \"%1%\" (%2%)"
 msgstr "关闭“%1%”（%2%）"
 
-msgid "Global"
-msgstr "全局"
+msgid "Minimum mixed sublayer thickness"
+msgstr "最小打印厚度"
+
+msgid "Minimum thickness of each mixed or gradient filament sublayer. Color ratios are adjusted when necessary while preserving the total layer height. Slicing stops with an error if the layer is too thin to fit all colors. Set to 0 to disable this limit."
+msgstr "每个混色或渐变耗材子层的最小厚度。必要时调整颜色比例，同时保持整层厚度不变。如果整层太薄，无法容纳所有颜色，切片将报错。设为 0 可关闭此限制。"
+
+#, boost-format
+msgid "Mixed filament %1% at Z=%2% mm cannot fit %3% sublayers with a minimum thickness of %4% mm. Increase the layer height or reduce Minimum mixed sublayer thickness."
+msgstr "混色耗材 %1% 在 Z=%2% mm 处无法容纳 %3% 个最小厚度为 %4% mm 的子层。请增大层高或减小最小打印厚度。"
 
 msgid "affected Plate setting(s)"
 msgstr "受影响的打印盘设置"
@@ -5619,6 +5687,11 @@ msgstr "受影响的打印盘设置"
 #, boost-format
 msgid "%1% object(s)"
 msgstr "%1% 个对象"
+
+msgid ""
+"The loaded configuration contains conflicting process settings. The "
+"following settings will be turned off:"
+msgstr "载入的配置存在工艺参数冲突，将关闭以下设置："
 
 msgid ""
 "This object has an active Scarf joint seam setting stored at Volume, "
@@ -5655,18 +5728,6 @@ msgid ""
 msgstr ""
 "未启用该功能，因为有一项启用的斜拼接缝设置保存在零件、材料或层范围作用域中。"
 "请先关闭该较低作用域设置，然后重试。"
-
-#, boost-format
-msgid "Enabling \"%1%\" conflicts with the following active settings."
-msgstr "启用“%1%”与以下当前设置冲突。"
-
-msgid ""
-"To keep the feature you just enabled, Creality Print will make the following "
-"changes:"
-msgstr "为保留本次启用的功能，Creality Print 将进行以下调整："
-
-msgid "Apply these changes?"
-msgstr "是否应用这些更改？"
 
 msgid ""
 "Print By Object: \n"
@@ -6003,6 +6064,9 @@ msgstr "终点"
 
 msgid "Customize"
 msgstr "自定义"
+
+msgid "Gray safe"
+msgstr "灰度安全"
 
 msgid "Other layer filament sequence"
 msgstr "其它层耗材打印顺序"
@@ -6346,6 +6410,9 @@ msgstr "选择 (PNG/SVG) 文件作为热床纹理："
 msgid "Choose an STL file to import bed model from:"
 msgstr "选择 STL 文件来导入床模型:"
 
+msgid "Click to edit ratio"
+msgstr "点击编辑比例"
+
 msgid "Edit Mixed Filament"
 msgstr "编辑混色耗材"
 
@@ -6655,6 +6722,9 @@ msgstr "跳转到网页"
 
 msgid "Keyboard Shortcuts"
 msgstr "快捷键"
+
+msgid "Global"
+msgstr "全局"
 
 msgid "Toolbar"
 msgstr "工具栏"
@@ -7852,6 +7922,12 @@ msgstr ""
 "热床温度 >= 1）\n"
 "热床温度 <= 200）"
 
+#, c-format, boost-format
+msgid ""
+"The V-shape mode supports up to %d patterns. Please reduce the PA range or "
+"increase the PA step."
+msgstr "V 形模式最多支持 %d 组图案。请缩小 PA 范围或增大 PA 步长。"
+
 msgid "Temperature calibration"
 msgstr "温度校准"
 
@@ -9003,6 +9079,9 @@ msgstr "无耗材"
 msgid "Objects"
 msgstr "对象"
 
+msgid "Obj"
+msgstr "对象"
+
 #, c-format, boost-format
 msgid "%s Update"
 msgstr "%s 更新"
@@ -9897,6 +9976,9 @@ msgstr "层高和首层层高须大于 0，且不超过喷嘴直径（%s mm）�
 msgid "Current preset first layer height: %s mm, layer height: %s mm"
 msgstr "当前预设首层层高：%s mm，层高：%s mm"
 
+msgid "No compatible Hyper PLA preset is available for the current printer."
+msgstr "当前打印机没有兼容的 Hyper PLA 预设。"
+
 msgid "Choose SLA archive:"
 msgstr "选择SLA存档："
 
@@ -10345,6 +10427,12 @@ msgstr "开始打印失败。"
 msgid "print started"
 msgstr "打印已开始"
 
+msgid "Difference explanations"
+msgstr "差异解读"
+
+msgid "AI support recommendations"
+msgstr "AI 推荐支撑方案"
+
 msgid "AI Chat Assistant"
 msgstr "AI助手(Beta)"
 
@@ -10659,22 +10747,9 @@ msgid "Click to reset all settings to the last saved preset."
 msgstr "点击以将所有设置还原到最后一次保存的版本。"
 
 msgid ""
-"Prime tower is required for smooth timeplase. There may be flaws on the "
-"model without prime tower. Are you sure you want to disable prime tower?"
-msgstr ""
-"平滑模式的延时摄影需要擦料塔，否则打印件上可能会有瑕疵。您确定要关闭擦料塔"
-"吗？"
-
-msgid ""
 "Smooth timelapse needs a prime tower on every layer, which is not compatible "
 "with \"No sparse layers\". \"No sparse layers\" has been turned off."
 msgstr "平滑延时摄影需要每层都有擦拭塔，与“无稀疏层”不兼容。已关闭“无稀疏层”。"
-
-msgid ""
-"Prime tower is required for smooth timelapse. There may be flaws on the "
-"model without prime tower. Do you want to enable prime tower?"
-msgstr ""
-"平滑模式的延时摄影需要擦料塔，否则打印件上可能会有瑕疵。您想打开擦料塔吗？"
 
 msgid ""
 "\"No sparse layers\" is not compatible with smooth timelapse, which needs a "
@@ -10878,6 +10953,9 @@ msgstr "空驶速度"
 msgid "Jerk(XY)"
 msgstr "抖动（XY轴）"
 
+msgid "Recommend supports"
+msgstr "推荐支撑方案"
+
 msgid "Raft"
 msgstr "筏层"
 
@@ -10975,7 +11053,7 @@ msgstr "打印温度"
 msgid ""
 "Bed temperature when cool plate is installed. Value 0 means the filament "
 "does not support to print on the Cool Plate"
-msgstr "安装低温打印热床时的热床温度。0值表示这个耗材丝不支持低温打印热床"
+msgstr "安装低温增稳平台板时的热床温度。0值表示这个耗材丝不支持低温增稳平台板"
 
 msgid "Engineering plate"
 msgstr "工程材料热床"
@@ -11358,11 +11436,11 @@ msgstr "%s 有一个警告"
 msgid "%s info"
 msgstr "%s 信息"
 
-msgid "Adjust Model"
-msgstr "调整对象"
+msgid "Cancel Export"
+msgstr "取消导出"
 
-msgid "Continue Export (Not Recommended)"
-msgstr "继续导出（不推荐）"
+msgid "Continue Export"
+msgstr "继续导出"
 
 #, c-format, boost-format
 msgid "%s information"
@@ -12250,6 +12328,18 @@ msgstr "所选打印机预设中的喷嘴变体数据不完整或不一致。"
 msgid "The nozzle variant parameters are invalid."
 msgstr "喷嘴变体参数无效。"
 
+msgid "You need to select at least one filament preset."
+msgstr "您需要至少选择一个材料预设。"
+
+msgid "You need to select at least one process preset."
+msgstr "您需要至少选择一个工艺预设。"
+
+msgid "Create filament presets failed. As follows:\n"
+msgstr "创建材料预设失败。如下：\n"
+
+msgid "Create process presets failed. As follows:\n"
+msgstr "创建工艺预设失败。如下：\n"
+
 msgid "Create Printer"
 msgstr "创建打印机"
 
@@ -12367,18 +12457,6 @@ msgstr ""
 "- 是：覆盖同名的打印机预设，具有相同预设名称的材料和工艺预设将被重新创建，没"
 "有相同预设名称的材料和工艺预设将被保留。\n"
 "- 取消：不创建预设，返回到创建界面。\""
-
-msgid "You need to select at least one filament preset."
-msgstr "您需要至少选择一个材料预设。"
-
-msgid "You need to select at least one process preset."
-msgstr "您需要至少选择一个工艺预设。"
-
-msgid "Create filament presets failed. As follows:\n"
-msgstr "创建材料预设失败。如下：\n"
-
-msgid "Create process presets failed. As follows:\n"
-msgstr "创建工艺预设失败。如下：\n"
 
 msgid "Based on"
 msgstr "基于"
@@ -13113,6 +13191,9 @@ msgstr "点击鼠标右键显示更多操作"
 # generated by robot
 msgid "Advance parameters"
 msgstr "点击开启高级参数"
+
+msgid "Explain parameter differences"
+msgstr "解读参数差异"
 
 msgid "View all object's settings"
 msgstr "查看所有对象的配置"
@@ -13973,6 +14054,12 @@ msgstr "ZAA 线性候选路径没有活动的实例绑定。"
 msgid "ZAA path ordinal changed between validation and registration"
 msgstr "ZAA 路径诊断编号在校验与登记之间发生变化。"
 
+msgid "Invalid wipe tower wall coordinates for filament change."
+msgstr "用于换料的擦拭塔壁坐标无效。"
+
+msgid "No valid wipe tower wall segment is available for filament change."
+msgstr "没有可用于换料的有效擦拭塔壁线段。"
+
 msgid "Restoring support painting"
 msgstr "正在恢复支撑绘制"
 
@@ -14135,6 +14222,13 @@ msgstr "离其它对象太近，可能会发生碰撞。\n"
 
 msgid " is too close to exclusion area, and collisions will be caused.\n"
 msgstr "离不可打印区域太近，会发生碰撞。\n"
+
+msgid ""
+"Arc fitting and smooth speed discontinuity area cannot be enabled at the "
+"same time. Disable one of them before slicing."
+msgstr ""
+"圆弧拟合与“平滑速度不连续区域（实验）”不能同时启用。请关闭其中一项后重新切"
+"片。"
 
 msgid ""
 "The following process modes cannot be enabled together for the same object: "
@@ -14654,11 +14748,11 @@ msgstr "其它层"
 msgid ""
 "Bed temperature for layers except the initial one. Value 0 means the "
 "filament does not support to print on the Cool Plate"
-msgstr "非首层热床温度。0值表示这个耗材丝不支持低温打印热床"
+msgstr "非首层热床温度。0值表示这个耗材丝不支持低温增稳平台板"
 
 # generated by robot
 msgid "Cool Plate "
-msgstr "冷却板"
+msgstr "低温增稳平台板"
 
 # generated by robot
 msgid ""
@@ -14707,7 +14801,7 @@ msgstr "首层"
 msgid ""
 "Bed temperature of the initial layer. Value 0 means the filament does not "
 "support to print on the Cool Plate"
-msgstr "首层热床温度。0值表示这个耗材丝不支持低温打印热床"
+msgstr "首层热床温度。0值表示这个耗材丝不支持低温增稳平台板"
 
 # generated by robot
 msgid ""
@@ -14832,7 +14926,7 @@ msgstr ""
 msgid "Cooling overhang threshold"
 msgstr "冷却悬空阈值"
 
-#, no-c-format
+#, fuzzy, c-format
 msgid ""
 "Force cooling fan to be specific speed when overhang degree of printed part "
 "exceeds this value. Expressed as percentage which indicides how much width "
@@ -15069,11 +15163,16 @@ msgstr ""
 "内部桥接的速度。如果该值以百分比表示，则将根据桥接速度进行计算。默认值为"
 "150%。"
 
-msgid "Smooth speed discontinuity area (Beta)"
-msgstr "平滑速度不连续区域（实验）"
-
-msgid "Add the speed transition between discontinuity area."
-msgstr "在速度不连续区域添加速度过渡区"
+msgid ""
+"Add the speed transition between discontinuity area.\n"
+"\n"
+"Note: this feature and arc fitting are mutually exclusive. Enabling either "
+"feature will ask for confirmation before turning off the other."
+msgstr ""
+"在速度不连续的区域添加速度过渡。\n"
+"\n"
+"注意：此功能与圆弧拟合互斥。启用其中任一功能时，都会先弹窗确认是否关闭另一"
+"项。"
 
 msgid "Smooth coefficient"
 msgstr "平滑系数"
@@ -16027,6 +16126,12 @@ msgstr "从这个速度开始冷却移动逐渐加速"
 msgid "Minimal purge on wipe tower"
 msgstr "擦拭塔上的最小清理量"
 
+msgid "Filament pre-flush volume"
+msgstr "换料预冲刷体积"
+
+msgid "After a filament change, the pre-flush volume of the new filament. With a prime tower, used for coarse pre-flushing on the tower. If Flush into objects' infill is enabled, the initial model infill is also printed at a reduced speed for this volume. Without a tower, controls the volume of internal infill initially printed at a reduced speed. Model infill slowdown works in conjunction with Pre-flush length slowdown. Set to 0 to disable these features."
+msgstr "换料后新耗材的预冲刷体积。有塔时，用于擦拭塔粗线预冲刷；若启用“冲刷到对象的填充”，模型填充开始时还会按此体积慢速打印。无塔时，用于控制内部填充开始时慢速打印的体积。模型填充降速需配合“预冲刷长度降速”使用。设为 0 关闭上述功能。"
+
 msgid ""
 "After a tool change, the exact position of the newly loaded filament inside "
 "the nozzle may not be known, and the filament pressure is likely not yet "
@@ -16792,9 +16897,6 @@ msgstr ""
 "开启这个设置，对象在切片后将得到精准的Z高度。它将通过微调对象最后几层的层高来"
 "确保对象Z高度精准。注意这是一个实验性参数。"
 
-msgid "Arc fitting"
-msgstr "圆弧拟合"
-
 # generated by robot
 msgid ""
 "Enable this to get a G-code file which has G2 and G3 moves. The fitting "
@@ -17070,6 +17172,18 @@ msgstr ""
 "从曲面上移除一定深度后，模型轮廓的剩余部分称为骨架。此参数用于调整此截面的密"
 "度。当两个区域具有相同的稀疏填充设置但骨架密度不同时，它们的骨架区域将形成重"
 "叠的截面。默认值与填充密度相同。"
+
+msgid "Minimum skeleton infill density"
+msgstr "最小骨架填充密度"
+
+msgid ""
+"Minimum skeleton infill density when the prime tower is disabled. The slicer "
+"may increase the actual skeleton infill density to accommodate flushing "
+"volume. When automatic density planning is inactive, this value is used as "
+"the skeleton infill density."
+msgstr ""
+"关闭擦拭塔时的最小骨架填充密度。切片器可根据冲刷量需求提高实际骨架填充密度。"
+"未启用自动密度规划时，此值直接作为骨架填充密度。"
 
 msgid "Skin infill density"
 msgstr "表皮填充密度"
@@ -17350,14 +17464,41 @@ msgstr ""
 msgid "Minimum surface slope for wall lowering"
 msgstr "墙体下压最小坡度"
 
-msgid "Sets the minimum slope for additional wall lowering, applied only to paths that pass the Z-layer anti-aliasing filter. The eligible slope range varies with layer height. Values that are too high may have no effect. Set to 0 to disable this compensation.\n\nFor example, with a 0.20 mm layer height and a 0.42 mm outer-wall line width, values of 35° or higher generally produce no additional lowering. The 35° value is not a fixed upper limit."
-msgstr "设置墙体额外下压补偿的最小坡度，仅对通过 Z 层抗锯齿筛选的路径生效。可处理的坡度范围随层高变化，设值过大可能不生效；设为 0 时关闭补偿。\n\n例如，层高 0.20 mm、外墙线宽 0.42 mm 时，设为 35° 或更大通常不会产生额外下压。35° 并非固定上限。"
+msgid ""
+"Sets the minimum slope for additional wall lowering, applied only to paths "
+"that pass the Z-layer anti-aliasing filter. The eligible slope range varies "
+"with layer height. Values that are too high may have no effect. Set to 0 to "
+"disable this compensation.\n"
+"\n"
+"For example, with a 0.20 mm layer height and a 0.42 mm outer-wall line "
+"width, values of 35° or higher generally produce no additional lowering. The "
+"35° value is not a fixed upper limit."
+msgstr ""
+"设置墙体额外下压补偿的最小坡度，仅对通过 Z 层抗锯齿筛选的路径生效。可处理的坡"
+"度范围随层高变化，设值过大可能不生效；设为 0 时关闭补偿。\n"
+"\n"
+"例如，层高 0.20 mm、外墙线宽 0.42 mm 时，设为 35° 或更大通常不会产生额外下"
+"压。35° 并非固定上限。"
 
 msgid "ZAA slice-plane offset"
 msgstr "切片面 Z 偏移"
 
-msgid "Sets the Z offset of the slicing plane relative to the bottom of each layer, affecting the dynamic layer thickness. When set to 0, the system automatically selects a suitable offset based on the layer height, including adaptive layer heights. The first layer is always sliced at its midplane.\n\nA larger value allows less downward adjustment and more upward adjustment of paths, increasing the risk of interference with higher paths. Keeping the default value is recommended."
-msgstr "设置切片平面相对于每层底面的 Z 向偏移量，影响各层的动态层厚。设为 0 时，系统会根据层高自动选择合适的偏移量，支持自适应层高。首层始终使用层高中间平面进行切片。\n\n数值越大，路径向下调整的范围越小、向上调整的范围越大，与更高路径发生干涉的风险也越高。建议保留默认值。"
+msgid ""
+"Sets the Z offset of the slicing plane relative to the bottom of each layer, "
+"affecting the dynamic layer thickness. When set to 0, the system "
+"automatically selects a suitable offset based on the layer height, including "
+"adaptive layer heights. The first layer is always sliced at its midplane.\n"
+"\n"
+"A larger value allows less downward adjustment and more upward adjustment of "
+"paths, increasing the risk of interference with higher paths. Keeping the "
+"default value is recommended."
+msgstr ""
+"设置切片平面相对于每层底面的 Z 向偏移量，影响各层的动态层厚。设为 0 时，系统"
+"会根据层高自动选择合适的偏移量，支持自适应层高。首层始终使用层高中间平面进行"
+"切片。\n"
+"\n"
+"数值越大，路径向下调整的范围越小、向上调整的范围越大，与更高路径发生干涉的风"
+"险也越高。建议保留默认值。"
 
 msgid "Lock top-surface fill direction"
 msgstr "锁定顶面填充方向"
@@ -17590,9 +17731,6 @@ msgid ""
 "layer hight when enable adaptive layer height"
 msgstr "挤出头最大可打印的层高。用于限制开启自适应层高时的最大层高。"
 
-msgid "Extrusion rate smoothing"
-msgstr "平滑挤出率"
-
 msgid ""
 "This parameter smooths out sudden extrusion rate changes that happen when "
 "the printer transitions from printing a high flow (high speed/larger width) "
@@ -17619,7 +17757,8 @@ msgid ""
 "\n"
 "This feature is known as Pressure Equalizer in Prusa slicer.\n"
 "\n"
-"Note: this parameter disables arc fitting."
+"Note: this feature and arc fitting are mutually exclusive. Enabling either "
+"feature will ask for confirmation before turning off the other."
 msgstr ""
 "此参数是打印机从打印高流量挤出（高速/较大宽度）向低流量挤出（低速/较小宽度）"
 "时用于突然变化挤出速率的平滑，反之亦然。\n"
@@ -17638,7 +17777,7 @@ msgstr ""
 "\n"
 "这个功能在Prusa切片机中被称为压力均衡器。\n"
 "\n"
-"注意：此参数禁用圆弧拟合。"
+"注意：此功能与圆弧拟合互斥，启用其中一项时将提示确认，确认后关闭另一项。"
 
 msgid "mm³/s²"
 msgstr "mm³/s²"
@@ -17655,14 +17794,31 @@ msgid ""
 "Default value of 3 works well for most cases. If your printer is stuttering, "
 "increase this value to reduce the number of adjustments made\n"
 "\n"
-"Allowed values: 0.5-5"
+"Allowed values: 0.5-5\n"
+"\n"
+"Adjacent segments with the same output speed may be merged. Merged segments "
+"can exceed this length."
 msgstr ""
 "值越低，挤出速率过渡越平滑。然而，这会导致gcode文件大得多，打印机需要处理的指"
 "令也更多。\n"
 "\n"
 "默认值3在大多数情况下效果良好。如果您的打印机卡顿，请增加此值以减少调整次数\n"
 "\n"
-"允许值：0.5-5"
+"允许值：0.5-5\n"
+"\n"
+"输出速度相同的相邻子段可能合并，合并后的段长可能超过此值。"
+
+msgid "Apply only on external features"
+msgstr "仅应用于外墙和悬垂"
+
+msgid ""
+"Applies extrusion rate smoothing only on external perimeters and overhangs. "
+"This can help reduce artefacts due to sharp speed transitions on externally "
+"visible overhangs without impacting the print speed of features that will "
+"not be visible to the user."
+msgstr ""
+"仅对外墙和悬垂墙应用挤出率平滑。这有助于减少外部可见悬垂处因速度突变产生的瑕"
+"疵，同时不影响内墙、填充等不可见特征的打印速度。"
 
 msgid "Material shortage recovery after overhang(Beta)"
 msgstr "改善悬垂段后缺料（实验）"
@@ -17911,6 +18067,19 @@ msgid ""
 msgstr ""
 "当空驶完全在填充区域内时不触发回抽。这意味着即使漏料也是不可见的。对于复杂模"
 "型，该设置能够减少回抽次数以及打印时长，但是会造成G-code生成变慢"
+
+msgid "Wait for nozzle temperature after filament change"
+msgstr "换料后等待喷嘴温度"
+
+msgid ""
+"Enable automatic nozzle temperature waiting after filament changes during "
+"multi-nozzle printing. Requires ooze prevention to be enabled. Disabled by "
+"default. Disabling ooze prevention or this option omits this automatic wait. "
+"Temperature commands in start and custom G-code are unaffected."
+msgstr ""
+"多喷嘴打印时，启用换料后的自动喷嘴温度等待。需要先开启喷嘴预热，默认关闭。关"
+"闭喷嘴预热或本选项时，不生成这处自动等待指令。起始及自定义 G-code 中的温控指"
+"令不受影响。"
 
 # generated by robot
 msgid ""
@@ -18710,6 +18879,14 @@ msgstr ""
 "如果启用，将不会在没有换色的层打印擦拭塔。存在换色的层时，挤出机将降低高度打"
 "印擦拭塔。用户应该确保不会与打印内容发生冲突。"
 
+msgid "Extra interlayer wipe layers"
+msgstr "额外层间擦拭层数"
+
+msgid ""
+"Number of consecutive single-color layers that use a serpentine wipe path on "
+"the prime tower."
+msgstr "连续单色层使用蛇形路径在擦拭塔上进行擦拭的层数。"
+
 msgid "Prime all printing extruders"
 msgstr "所有挤出机画线"
 
@@ -19401,18 +19578,24 @@ msgstr "底部填充冲刷层数"
 
 msgid ""
 "When flushing into objects skeleton is enabled, force the bottom N object "
-"layers to purge on the prime tower before printing fill or skeleton, then "
-"skin and walls. This does not change bottom shell layers."
-msgstr "启用冲刷到对象骨架时，强制在对象底部 N 层打印填充或骨架前先在擦拭塔上冲刷，再打印表皮和墙体。此设置不会改变底部壳体层数。"
+"layers to purge on the prime tower before printing skeleton, then walls in "
+"the configured order, then skin and surface fill. This does not change "
+"bottom shell layers."
+msgstr ""
+"启用冲刷到对象骨架后，强制对象底部 N 层在打印骨架前先在擦拭塔上冲刷，然后按配"
+"置的顺序打印墙体，最后打印表皮和表面填充。此设置不会改变底部壳体层数。"
 
 msgid "Top fill flush layers"
 msgstr "顶部填充冲刷层数"
 
 msgid ""
 "When flushing into objects skeleton is enabled, force the top N object "
-"layers to purge on the prime tower before printing fill or skeleton, then "
-"skin and walls. This does not change top shell layers."
-msgstr "启用冲刷到对象骨架时，强制在对象顶部 N 层打印填充或骨架前先在擦拭塔上冲刷，再打印表皮和墙体。此设置不会改变顶部壳体层数。"
+"layers to purge on the prime tower before printing skeleton, then walls in "
+"the configured order, then skin and surface fill. This does not change top "
+"shell layers."
+msgstr ""
+"启用冲刷到对象骨架后，强制对象顶部 N 层在打印骨架前先在擦拭塔上冲刷，然后按配"
+"置的顺序打印墙体，最后打印表皮和表面填充。此设置不会改变顶部壳体层数。"
 
 msgid "Skeleton wipe speed"
 msgstr "骨架擦拭速度"
@@ -19421,7 +19604,20 @@ msgid ""
 "When flushing into objects skeleton is enabled, set the speed for slowed "
 "skeleton paths after a material change. Percent values are calculated from "
 "the speed each skeleton path would normally use."
-msgstr "启用冲刷到对象骨架时，设置换料后骨架路径的减速打印速度。百分比以各骨架路径正常使用的速度为基准计算。"
+msgstr ""
+"启用冲刷到对象骨架时，设置换料后骨架路径的减速打印速度。百分比以各骨架路径正"
+"常使用的速度为基准计算。"
+
+msgid "Extra length on restart without prime tower"
+msgstr "无塔换料时额外回填长度"
+
+msgid ""
+"When the prime tower is disabled, this additional length is added to the "
+"printer or filament extra length on restart after a material change. It has "
+"no effect when the prime tower is enabled."
+msgstr ""
+"未启用擦拭塔时，在打印机或耗材设置的换料额外回填长度基础上，进一步增加的回填"
+"长度。启用擦拭塔时，该参数不生效。"
 
 msgid "Print prime volume into solid skeleton"
 msgstr "将预挤出量打印到实心骨架中"
@@ -19431,7 +19627,8 @@ msgid ""
 "every filament's minimum purge on the tower is zero. The prime volume is "
 "printed into a volume-sized solid skeleton inside the model."
 msgstr ""
-"当预挤出量小于 10 mm³ 且所有耗材在擦拭塔上的最小冲刷量均为零时，取消独立擦拭塔。预挤出材料将打印到模型内部与其体积相匹配的实心骨架中。"
+"当预挤出量小于 10 mm³ 且所有耗材在擦拭塔上的最小冲刷量均为零时，取消独立擦拭"
+"塔。预挤出材料将打印到模型内部与其体积相匹配的实心骨架中。"
 
 msgid "Width of prime tower"
 msgstr "擦拭塔宽度，最大值为机器的最大XY尺寸。"
@@ -19601,6 +19798,9 @@ msgid ""
 "line. This keeps startup blobs inside the tower."
 msgstr "沿首条排料线将擦拭塔排料起点向塔内移动，使起始堆料保留在塔内部。"
 
+msgid "In-tower filament change"
+msgstr "盘内换料"
+
 msgid "Bottom corner rib length"
 msgstr "底部角肋长度"
 
@@ -19611,6 +19811,12 @@ msgid ""
 msgstr ""
 "方形擦拭塔底部方形角肋的边长。角肋与冲刷区域的接触长度保持不变，外伸部分向上"
 "逐渐收窄，并在塔顶与冲刷块边缘齐平。设置为 0 时使用外墙线间距。"
+
+msgid "Fillet wall"
+msgstr "外墙倒圆角"
+
+msgid "The wall of prime tower will fillet"
+msgstr "擦料塔外墙倒圆角"
 
 # generated by robot
 msgid "Extra flow for purging"
@@ -19854,6 +20060,32 @@ msgid ""
 msgstr ""
 "此选项用于自动识别内部狭窄的实心填充。开启后，将对狭窄实心区域使用同心填充加"
 "快打印速度。否则使用默认的直线填充。"
+
+msgid "Detect floating vertical shells"
+msgstr "识别悬空实心填充"
+
+msgid ""
+"Identify floating paths in narrow internal solid infill regions above sparse infill or internal voids, and print those paths at the bridge speed. "
+"Unmarked paths, or all paths when this option is disabled, use the vertical shell speed. "
+"Requires \"Detect narrow internal solid infill\" to be enabled."
+msgstr ""
+"识别下方存在稀疏填充或内部空洞的狭窄内部实心填充区域中的悬空路径，并使用桥接速度打印这些路径。"
+"未被标记为悬空的路径，以及关闭此选项后该区域内的所有路径，均使用斜面填充速度。"
+"需开启“识别狭窄内部实心填充”。"
+
+msgid "Vertical shell speed"
+msgstr "斜面填充速度"
+
+msgid ""
+"Speed for narrow internal solid infill regions that overlap sparse infill or internal voids in the layer below. "
+"Requires \"Detect narrow internal solid infill\" to be enabled. "
+"Percentages are relative to the internal solid infill speed. "
+"When \"Detect floating vertical shells\" is enabled, paths identified as floating use the bridge speed instead."
+msgstr ""
+"用于下方存在稀疏填充或内部空洞的狭窄内部实心填充区域。"
+"需开启“识别狭窄内部实心填充”。"
+"百分比以内部实心填充速度为基准。"
+"开启“识别悬空实心填充”后，其中被识别为悬空的路径改用桥接速度。"
 
 msgid "Dithering cadence height A"
 msgstr "抖动节奏高度 A"
@@ -20662,6 +20894,45 @@ msgstr "未知的文件格式。输入文件的扩展名必须为.3mf或.zip .am
 msgid "Canceled"
 msgstr "已取消"
 
+#~ msgid ""
+#~ "Prime tower is required for smooth timelapse. There may be flaws on the "
+#~ "model without prime tower. Do you want to enable prime tower?"
+#~ msgstr ""
+#~ "平滑模式的延时摄影需要擦料塔，否则打印件上可能会有瑕疵。您想打开擦料塔吗？"
+
+#~ msgid ""
+#~ "Prime tower is required for smooth timeplase. There may be flaws on the "
+#~ "model without prime tower. Are you sure you want to disable prime tower?"
+#~ msgstr ""
+#~ "平滑模式的延时摄影需要擦料塔，否则打印件上可能会有瑕疵。您确定要关闭擦料塔"
+#~ "吗？"
+
+#~ msgid "Add the speed transition between discontinuity area."
+#~ msgstr "在速度不连续区域添加速度过渡区"
+
+#~ msgid ""
+#~ "When flushing into objects skeleton is enabled, force the bottom N object "
+#~ "layers to purge on the prime tower before printing fill or skeleton, then "
+#~ "skin and walls. This does not change bottom shell layers."
+#~ msgstr ""
+#~ "启用冲刷到对象骨架时，强制在对象底部 N 层打印填充或骨架前先在擦拭塔上冲"
+#~ "刷，再打印表皮和墙体。此设置不会改变底部壳体层数。"
+
+#~ msgid ""
+#~ "When flushing into objects skeleton is enabled, force the top N object "
+#~ "layers to purge on the prime tower before printing fill or skeleton, then "
+#~ "skin and walls. This does not change top shell layers."
+#~ msgstr ""
+#~ "启用冲刷到对象骨架时，强制在对象顶部 N 层打印填充或骨架前先在擦拭塔上冲"
+#~ "刷，再打印表皮和墙体。此设置不会改变顶部壳体层数。"
+
+#~ msgid ""
+#~ "Arc fitting and extrusion rate smoothing cannot be enabled at the same "
+#~ "time. Extrusion rate smoothing has been set to 0 (disabled)."
+#~ msgstr ""
+#~ "圆弧拟合与平滑挤出率不能同时开启。已将平滑挤出率设为 0（关闭），保留圆弧拟"
+#~ "合。"
+
 #, c-format, boost-format
 #~ msgid ""
 #~ "The current layer heights are outside the range supported by nozzle %d."
@@ -21049,3 +21320,144 @@ msgstr "已取消"
 
 #~ msgid "Right Below"
 #~ msgstr "右下"
+
+#: src/libslic3r/PrintConfig.cpp
+msgid "Time flush interval"
+msgstr "定时冲刷间隔"
+
+#: src/libslic3r/PrintConfig.cpp
+msgid "Time flush G-code"
+msgstr "定时冲刷 G-code"
+
+#: src/libslic3r/PrintConfig.cpp
+msgid "Minimum estimated printing time in seconds between time flushes. With a wipe tower, flushing runs before a filament change or before a normal tower visit on a sparse tower layer. The nozzle flushes outside the plate, then continues directly to the tower entry. Towers without sparse layers still flush only before filament changes. Without a tower, including single-color printing, flushing waits for an internal infill path boundary. Small or narrow model islands suppress time flushing. The actual interval may be longer. Set to 0 to disable time flushing."
+msgstr "两次定时冲刷之间的最短预计打印时间（秒）。有擦拭塔时，在换料前或正常前往塔稀疏层打印前执行冲刷，喷嘴到盘外冲刷后直接前往塔入口。无稀疏层的塔仍仅在换料前冲刷。无塔时（包括单色打印），在内部填充路径边界等待冲刷。小面积或狭窄的模型孤岛会禁止定时冲刷，实际间隔可能更长。设为 0 禁用。"
+
+#: src/libslic3r/PrintConfig.cpp
+msgid "Runs when overdue before a tower filament change, before a normal tower visit on a sparse tower layer, or at an internal infill path boundary without a tower. Towers without sparse layers still flush only before filament changes. Time keeps accumulating outside these nodes. Layers with model islands smaller than 25 square millimeters or without a 2 mm inset suppress time flushing. Tower flushes continue directly to the tower entry; other flushes return to the model. The interval may be exceeded while waiting for a safe node. Like Time lapse G-code, supports [layer_num], [layer_z] and [max_layer_z] with the same layer values and expression syntax. Use [return_x], [return_y] and [return_z] for the final tower entry position on a normal tower visit, or the nozzle position at other triggers, [current_tool] for the zero-based tool index, and [time_flush_elapsed] for estimated seconds since the previous flush. Expressions such as {layer_z + 0.4} and {if time_flush_elapsed > 0}...{endif} are evaluated before G-code comments, even when preceded by a semicolon. The script must preserve coordinate origin, positioning modes and units; independent flushes must also preserve the active tool. The slicer restores position and absolute E for moves it can parse. Commands wrapped in M950 are passed through without tracking their motion, E resets or duration; firmware or the script must handle recovery. With or without a tower, use time_flush_has_toolchange in both Filament change G-code and Time flush G-code to combine an overdue flush with a filament change. It is true only for that combined event: skip the ordinary change and let Time flush G-code select [next_extruder] at the flush station using [new_filament_temp]. No-tower combined changes resume at the first new-filament print path. The active no-tower change branch must use this state; phased skeleton flushes keep their original flow."
+msgstr "达到间隔后，在塔换料前、正常前往塔稀疏层打印前，或无塔时的内部填充路径边界执行。无稀疏层的塔仍仅在换料前冲刷。在其他位置持续累计时间。模型孤岛面积小于 25 平方毫米或无法内缩 2 毫米时，该层不执行定时冲刷。有塔冲刷后直接前往塔入口，其他冲刷返回模型；等待安全位置时可能超过设定间隔。与延时摄影 G-code 一样，支持 [layer_num]、[layer_z]、[max_layer_z] 及相同的表达式语法。正常去塔时，[return_x]、[return_y]、[return_z] 表示最终塔入口坐标；其他触发位置表示喷嘴当前坐标。[current_tool] 为从 0 开始的工具编号，[time_flush_elapsed] 为上次冲刷后的预计秒数。{layer_z + 0.4} 和 {if time_flush_elapsed > 0}...{endif} 等表达式会在解析 G-code 注释前求值，即使前面有分号也一样。脚本必须保持坐标原点、定位模式和单位；独立冲刷还须保持当前工具。切片器会为可解析的移动恢复位置和绝对 E。M950 包裹的指令直接输出，不跟踪其中的移动、E 重置或耗时，需由固件或脚本负责恢复。 有塔或无塔时，在耗材更换和定时冲刷两段 G-code 中使用 time_flush_has_toolchange，可合并到期冲刷与换料。仅合并执行时为 true：跳过普通换料，由定时冲刷模板在冲刷位选择 [next_extruder] 并使用 [new_filament_temp]。无塔合并冲刷后返回新色首条打印路径；当前无塔换料分支须使用此状态，分阶段骨架冲刷仍按原流程执行。"
+
+msgid "Pre-flush length slowdown"
+msgstr "预冲刷长度降速"
+
+msgid "After a filament change, apply this speed limit to the model infill extrusion volume specified by Filament pre-flush volume. For example, a value of 10 limits only the first 10 mm³ of infill extrusion, then restores normal speed. The volumetric flow limit is this percentage of the filament's maximum volumetric speed. With a prime tower, model infill speed limiting requires Flush into objects' infill to be enabled. Without a tower, applies to internal infill. Travel and retraction do not count toward the volume. This percentage also applies to coarse pre-flushing on the prime tower; tower purging does not reduce the model infill volume budget. Lower model printing speeds are preserved. Set to 0 to disable this additional speed limit."
+msgstr "换料后，按“换料预冲刷体积”对模型填充限速。例如设为 10 时，只对前 10 mm³ 的填充挤出量限速，之后恢复正常速度。流量上限为此比例乘以耗材最大体积速度。有塔时，模型填充限速须勾选“冲刷到对象的填充”；无塔时用于内部填充。空驶和回抽不计入体积。此比例也用于擦拭塔粗线预冲刷，塔上冲刷不抵扣模型填充体积。模型原速度更低时不提速。设为 0 可关闭此额外限速。"
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "No-tower infill"
+msgstr "无塔填充"
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Enable prime tower and slice again"
+msgstr "启用擦拭塔并重新切片"
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Continue without prime tower"
+msgstr "继续使用无塔模式"
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "The no-tower algorithm for plate %1% requires %2% external purge visits, exceeding 100.\nThe model has limited internal infill available for purging. Enabling a prime tower may reduce external purge travel and improve print quality.\n\nEnable the prime tower and slice again, or keep the current no-tower result?"
+msgstr "当前第 %1% 盘的无塔算法预计需要外出冲刷 %2% 次，已超过 100 次。\n模型内部可用于冲刷的填充路径有限。启用擦拭塔可能减少外部抛料，改善打印效果。\n\n是否启用擦拭塔并重新切片？也可选择继续使用无塔模式，保留当前切片结果。"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Updating parameter packages..."
+msgstr "正在更新参数包…"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Failed to update parameter packages. Please try again."
+msgstr "参数包更新失败，请重试。"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Parameter update"
+msgstr "参数更新"
+
+#: src/slic3r/GUI/GUI_App.cpp
+#, c-format
+msgid "Updated to %s"
+msgstr "已更新到 %s"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Update content:"
+msgstr "更新内容："
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "No update description was provided."
+msgstr "本次更新未提供更新说明。"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "The update will be applied when you create or reopen a project."
+msgstr "本次更新将在新建或重新打开项目时生效。"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "The update will be applied after slicing finishes."
+msgstr "本次更新将在切片结束后生效。"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Parameter packages updated"
+msgstr "参数包更新完成"
+
+#: src/slic3r/GUI/UpdateDialogs.cpp:32 src/slic3r/GUI/MainFrame.cpp:2924 src/slic3r/GUI/MainFrame.cpp:2924
+msgid "Check for Preset Updates"
+msgstr "检查预设更新"
+
+#: src/slic3r/GUI/UpdateDialogs.cpp:37 src/slic3r/GUI/UpdateDialogs.cpp:95
+msgid "Checking preset updates..."
+msgstr "正在检查预设更新…"
+
+#: src/slic3r/GUI/UpdateDialogs.cpp:47 src/slic3r/GUI/UpdateDialogs.cpp:116
+msgid "Remind me later"
+msgstr "稍后提醒"
+
+#: src/slic3r/GUI/UpdateDialogs.cpp:101
+msgid "Updates are available for the following added printers."
+msgstr "以下已添加机型有参数更新可用。"
+
+#: src/slic3r/GUI/UpdateDialogs.cpp:104
+#, c-format
+msgid "Target version: %s"
+msgstr "目标版本：%s"
+
+#: src/slic3r/GUI/UpdateDialogs.cpp:118
+#, c-format
+msgid "Update all (%d)"
+msgstr "更新全部（%d）"
+
+#: src/slic3r/GUI/UpdateParams.cpp:197
+msgid "No printers have been added. Add a printer before checking for updates."
+msgstr "尚未添加机型，请先添加机型再检查更新。"
+
+#: src/slic3r/GUI/UpdateParams.cpp:258
+msgid "All added printers are up to date."
+msgstr "已添加机型的预设均为最新版本。"
+
+#: src/slic3r/GUI/UpdateParams.cpp:222 src/slic3r/GUI/UpdateParams.cpp:233
+msgid "Failed to check preset updates. Please check your network and try again."
+msgstr "检查预设更新失败，请检查网络后重试。"
+
+#: src/slic3r/GUI/UpdateParams.cpp:217 src/slic3r/GUI/UpdateParams.cpp:285
+msgid "The printer list or account has changed. Please check again."
+msgstr "机型列表或账号已变更，请重新检查。"
+
+msgid "Timed pre-flush into prime tower time"
+msgstr "定时预冲刷进擦拭塔时间"
+
+msgid "Timed pre-flush into prime tower volume"
+msgstr "定时预冲刷进擦拭塔体积"
+
+msgid "Estimated idle time in minutes at which the time-based prime tower purge reaches its maximum. The amount grows linearly from the target filament's Minimal purge on wipe tower. Periodic off-plate flushing does not reset the filament's idle time. Set to 0 to disable."
+msgstr "目标耗材闲置达到此时间时，时间冲刷量达到上限。时间冲刷量按预计打印时间从目标耗材的「擦拭塔上的最小清理量」线性增加。盘外定时冲刷不会重置耗材的闲置时间。设为 0 关闭。"
+
+msgid "Maximum time-based purge volume on the prime tower. The tower uses the greater of the time-based amount and the color-change volume routed to the tower. A positive value below the target filament's Minimal purge on wipe tower uses that minimum. Set to 0 to disable."
+msgstr "擦拭塔时间冲刷量的上限。实际塔上冲刷量取时间冲刷量与分配到塔上的换色冲刷量中的较大值。上限大于 0 且低于目标耗材的「擦拭塔上的最小清理量」时，按该最小值计算。设为 0 关闭。"
+
+msgid "minutes (min)"
+msgstr "分钟 min"
+
+msgid "Minimum estimated printing time in minutes between time flushes. With a wipe tower, flushing runs before a filament change or before a normal tower visit on a sparse tower layer. The nozzle flushes outside the plate, then continues directly to the tower entry. Towers without sparse layers still flush only before filament changes. Without a tower, including single-color printing, flushing waits for an internal infill path boundary. Small or narrow model islands suppress time flushing. The actual interval may be longer. Set to 0 to disable time flushing."
+msgstr "两次定时冲刷之间的最短预计打印时间，单位为分钟。设置为 0 关闭。到期后在允许的换料、擦拭塔访问或内部填充路径边界执行；小尺寸或狭窄模型区域会延后执行，实际间隔可能更长。有塔时先到冲刷位置排料，再直接返回塔入口继续打印。"
+
+msgid "The prime tower extends outside the printable area. Move it inside the plate or reduce its size."
+msgstr "擦拭塔超出可打印区域。请将擦拭塔移回盘内或缩小尺寸。"
+
+msgid "Estimating idle purge timing (%1%/%2%)"
+msgstr "正在估算空闲冲刷时间（%1%/%2%）"

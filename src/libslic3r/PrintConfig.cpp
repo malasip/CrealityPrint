@@ -1,4 +1,6 @@
 #include "PrintConfig.hpp"
+#include "FDM/MachineVender.hpp"
+#include "FDM/NoWipeTowerMaterialChange.hpp"
 #include "ClipperUtils.hpp"
 #include "Config.hpp"
 #include "I18N.hpp"
@@ -546,6 +548,8 @@ static t_config_enum_values s_keys_map_InfillPattern {
     { "lateral-lattice", ipLateralLattice },
     { "lateral-honeycomb", ipLateralHoneycomb },
     { "field", ipField },
+    // Internal dispatch only; omitted from the user-selectable pattern lists.
+    { "floatingconcentric", ipFloatingConcentric },
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(InfillPattern)
 
@@ -853,6 +857,7 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(BedTemperatureMode)
 // BBS
 static const t_config_enum_values s_keys_map_LayerSeq = {
     { "Auto",              flsAuto },
+    { "GraySafe",          flsGraySafe },
     { "Customize",         flsCutomize },
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(LayerSeq)
@@ -1334,8 +1339,10 @@ void PrintConfigDef::init_fff_params()
     def->label = L("First layer filament sequence");
     def->enum_keys_map = &ConfigOptionEnum<LayerSeq>::get_enum_values();
     def->enum_values.push_back("Auto");
+    def->enum_values.push_back("GraySafe");
     def->enum_values.push_back("Customize");
     def->enum_labels.push_back(L("Auto"));
+    def->enum_labels.push_back(L("Gray safe"));
     def->enum_labels.push_back(L("Customize"));
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionEnum<LayerSeq>(flsAuto));
@@ -1345,8 +1352,10 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Other layers filament sequence");
     def->enum_keys_map = &ConfigOptionEnum<LayerSeq>::get_enum_values();
     def->enum_values.push_back("Auto");
+    def->enum_values.push_back("GraySafe");
     def->enum_values.push_back("Customize");
     def->enum_labels.push_back(L("Auto"));
+    def->enum_labels.push_back(L("Gray safe"));
     def->enum_labels.push_back(L("Customize"));
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionEnum<LayerSeq>(flsAuto));
@@ -1699,7 +1708,8 @@ void PrintConfigDef::init_fff_params()
     def           = this->add("smooth_speed_discontinuity_area", coBool);
     def->label    = L("Smooth speed discontinuity area (Beta)");
     def->category = L("Speed");
-    def->tooltip  = L("Add the speed transition between discontinuity area.");
+    def->tooltip  = L("Add the speed transition between discontinuity area.\n\n"
+                      "Note: this feature and arc fitting are mutually exclusive. Enabling either feature will ask for confirmation before turning off the other.");
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -2669,6 +2679,40 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats { 15. });
 
+    def = this->add("filament_pre_flush_volume", coFloats);
+    def->label = L("Filament pre-flush volume");
+    def->tooltip = L("After a filament change, the pre-flush volume of the new filament. "
+                     "With a prime tower, used for coarse pre-flushing on the tower. If Flush into objects' infill is enabled, the initial model infill is also printed at a reduced speed for this volume. Without a tower, controls the volume of internal infill initially printed at a reduced speed. Model infill slowdown works in conjunction with Pre-flush length slowdown. Set to 0 to disable these features.");
+    def->sidetext = L("mm³");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
+    def = this->add("filament_pre_flush_speed_ratio", coPercents);
+    def->label = L("Pre-flush length slowdown");
+    def->tooltip = L("After a filament change, apply this speed limit to the model infill extrusion volume specified by Filament pre-flush volume. For example, a value of 10 limits only the first 10 mm³ of infill extrusion, then restores normal speed. The volumetric flow limit is this percentage of the filament's maximum volumetric speed. With a prime tower, model infill speed limiting requires Flush into objects' infill to be enabled. Without a tower, applies to internal infill. Travel and retraction do not count toward the volume. This percentage also applies to coarse pre-flushing on the prime tower; tower purging does not reduce the model infill volume budget. Lower model printing speeds are preserved. Set to 0 to disable this additional speed limit.");
+    def->sidetext = L("%");
+    def->min = 0;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercents { 20. });
+
+    def = this->add("filament_pre_flush_tower_time", coFloats);
+    def->label = L("Timed pre-flush into prime tower time");
+    def->tooltip = L("Estimated idle time in minutes at which the time-based prime tower purge reaches its maximum. The amount grows linearly from the target filament's Minimal purge on wipe tower. Periodic off-plate flushing does not reset the filament's idle time. Set to 0 to disable.");
+    def->sidetext = "min";
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
+    def = this->add("filament_pre_flush_tower_volume", coFloats);
+    def->label = L("Timed pre-flush into prime tower volume");
+    def->tooltip = L("Maximum time-based purge volume on the prime tower. The tower uses the greater of the time-based amount and the color-change volume routed to the tower. A positive value below the target filament's Minimal purge on wipe tower uses that minimum. Set to 0 to disable.");
+    def->sidetext = L("mm³");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
     def = this->add("filament_cooling_final_speed", coFloats);
     def->label = L("Speed of the last cooling move");
     def->tooltip = L("Cooling moves are gradually accelerating towards this speed.");
@@ -3437,6 +3481,17 @@ void PrintConfigDef::init_fff_params()
                      "Requires at least one enabled mixed filament row.");
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("mixed_color_min_sublayer_height", coFloat);
+    def->label = L("Minimum mixed sublayer thickness");
+    def->category = L("Quality");
+    def->tooltip = L("Minimum thickness of each mixed or gradient filament sublayer. "
+                     "Color ratios are adjusted when necessary while preserving the total layer height. "
+                     "Slicing stops with an error if the layer is too thin to fit all colors. "
+                     "Set to 0 to disable this limit.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloat(0.02));
+
     //def = this->add("adaptive_layer_height", coBool);
     //def->label = L("Adaptive layer height");
     //def->category = L("Quality");
@@ -3995,6 +4050,16 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionPercent(25));
 
+    def           = this->add("minimum_skeleton_infill_density", coPercent);
+    def->label    = L("Minimum skeleton infill density");
+    def->category = L("Strength");
+    def->tooltip  = L("Minimum skeleton infill density when the prime tower is disabled. The slicer may increase the actual skeleton infill density to accommodate flushing volume. When automatic density planning is inactive, this value is used as the skeleton infill density.");
+    def->sidetext = "%";
+    def->min      = 0;
+    def->max      = 100;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(15));
+
     def           = this->add("skin_infill_density", coPercent);
     def->label    = L("Skin infill density");
     def->category = L("Strength");
@@ -4048,6 +4113,16 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(100., true)});
+
+    def           = this->add("skeleton_wipe_line_width", coFloatOrPercent);
+    def->label    = L("Skeleton wipe width");
+    def->category = L("Strength");
+    def->tooltip  = L("Adjust the skeleton line width used for slowed wiping after a material change in no-prime-tower mode.");
+    def->sidetext = L("mm");
+    def->ratio_over = "nozzle_diameter";
+    def->min      = 0;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloatOrPercent(100, true));
 
     def           = this->add("skeleton_wipe_line_width", coFloatOrPercent);
     def->label    = L("Skeleton wipe width");
@@ -4607,7 +4682,7 @@ void PrintConfigDef::init_fff_params()
     				 "For slower printers without pressure advance, the value should be set much lower. A value of 10-15mm3/s2 is a "
     				 "good starting point for direct drive extruders and 5-10mm3/s2 for Bowden style. \n\n"
     				 "This feature is known as Pressure Equalizer in Prusa slicer.\n\n"
-    				 "Note: this parameter disables arc fitting.");
+                     "Note: this feature and arc fitting are mutually exclusive. Enabling either feature will ask for confirmation before turning off the other.");
     def->sidetext = L("mm³/s²");
     def->min = 0;
     def->mode = comAdvanced;
@@ -4618,12 +4693,19 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("A lower value results in smoother extrusion rate transitions. However, this results in a significantly larger gcode file "
     				 "and more instructions for the printer to process. \n\n"
     				 "Default value of 3 works well for most cases. If your printer is stuttering, increase this value to reduce the number of adjustments made\n\n"
-    				 "Allowed values: 0.5-5");
+                    "Allowed values: 0.5-5\n\n"
+                    "Adjacent segments with the same output speed may be merged. Merged segments can exceed this length.");
     def->min = 0.5;
     def->max = 5;
     def->sidetext = L("mm");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(3.0));
+
+    def = this->add("extrusion_rate_smoothing_external_perimeter_only", coBool);
+    def->label = L("Apply only on external features");
+    def->tooltip = L("Applies extrusion rate smoothing only on external perimeters and overhangs. This can help reduce artefacts due to sharp speed transitions on externally visible overhangs without impacting the print speed of features that will not be visible to the user.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("msao_recovery_enable", coBool);
     def->label   = L("Material shortage recovery after overhang(Beta)");
@@ -5021,6 +5103,12 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Don't retract when the travel is in infill area absolutely. That means the oozing can't been seen. "
                      "This can reduce times of retraction for complex model and save printing time, but make slicing and "
                      "G-code generating slower");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("wait_for_temperature_after_toolchange", coBool);
+    def->label = L("Wait for nozzle temperature after filament change");
+    def->tooltip = L("Enable automatic nozzle temperature waiting after filament changes during multi-nozzle printing. Requires ooze prevention to be enabled. Disabled by default. Disabling ooze prevention or this option omits this automatic wait. Temperature commands in start and custom G-code are unaffected.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -5732,6 +5820,20 @@ void PrintConfigDef::init_fff_params()
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsNullable{100});
 
+    def = this->add("vertical_shell_speed", coFloatsOrPercents);
+    def->label = L("Vertical shell speed");
+    def->category = L("Speed");
+    def->tooltip = L("Speed for narrow internal solid infill regions that overlap sparse infill or internal voids in the layer below. "
+                     "Requires \"Detect narrow internal solid infill\" to be enabled. "
+                     "Percentages are relative to the internal solid infill speed. "
+                     "When \"Detect floating vertical shells\" is enabled, paths identified as floating use the bridge speed instead.");
+    def->sidetext = L("mm/s or %");
+    def->ratio_over = "internal_solid_infill_speed";
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(80, true)});
+
     def = this->add("spiral_mode", coBool);
     def->label = L("Spiral vase");
     def->tooltip = L("Spiralize smooths out the z moves of the outer contour. "
@@ -5881,6 +5983,13 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("wipe_tower_extra_interlayer_wipe_layers", coInt);
+    def->label = L("Extra interlayer wipe layers");
+    def->tooltip = L("Number of consecutive single-color layers that use a serpentine wipe path on the prime tower.");
+    def->sidetext = L("layers");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(5));
     def = this->add("single_extruder_multi_material_priming", coBool);
     def->label = L("Prime all printing extruders");
     def->tooltip = L("If enabled, all printing extruders will be primed at the front edge of the print bed at the start of the print.");
@@ -6167,7 +6276,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_labels.push_back("0.64");
     def->enum_labels.push_back("1");
     def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(0.25));
+    def->set_default_value(new ConfigOptionFloat(1));
 
     //BBS
     def = this->add("support_bottom_interface_spacing", coFloat);
@@ -6655,6 +6764,25 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString(""));
 
+    def = this->add("time_flush_interval", coFloat);
+    def->label = L("Time flush interval");
+    def->tooltip = L("Minimum estimated printing time in minutes between time flushes. With a wipe tower, flushing runs before a filament change or before a normal tower visit on a sparse tower layer. The nozzle flushes outside the plate, then continues directly to the tower entry. Towers without sparse layers still flush only before filament changes. Without a tower, including single-color printing, flushing waits for an internal infill path boundary. Small or narrow model islands suppress time flushing. The actual interval may be longer. Set to 0 to disable time flushing.");
+    def->sidetext = "min";
+    def->min = 0;
+    // Stored in seconds for existing profiles and G-code expressions; the GUI edits minutes.
+    def->max = 86400;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.0));
+
+    def = this->add("time_flush_gcode", coString);
+    def->label = L("Time flush G-code");
+    def->tooltip = L("Runs when overdue before a tower filament change, before a normal tower visit on a sparse tower layer, or at an internal infill path boundary without a tower. Towers without sparse layers still flush only before filament changes. Time keeps accumulating outside these nodes. Layers with model islands smaller than 25 square millimeters or without a 2 mm inset suppress time flushing. Tower flushes continue directly to the tower entry; other flushes return to the model. The interval may be exceeded while waiting for a safe node. Like Time lapse G-code, supports [layer_num], [layer_z] and [max_layer_z] with the same layer values and expression syntax. Use [return_x], [return_y] and [return_z] for the final tower entry position on a normal tower visit, or the nozzle position at other triggers, [current_tool] for the zero-based tool index, and [time_flush_elapsed] for estimated seconds since the previous flush. Expressions such as {layer_z + 0.4} and {if time_flush_elapsed > 0}...{endif} are evaluated before G-code comments, even when preceded by a semicolon. The script must preserve coordinate origin, positioning modes and units; independent flushes must also preserve the active tool. The slicer restores position and absolute E for moves it can parse. Commands wrapped in M950 are passed through without tracking their motion, E resets or duration; firmware or the script must handle recovery. With or without a tower, use time_flush_has_toolchange in both Filament change G-code and Time flush G-code to combine an overdue flush with a filament change. It is true only for that combined event: skip the ordinary change and let Time flush G-code select [next_extruder] at the flush station using [new_filament_temp]. No-tower combined changes resume at the first new-filament print path. The active no-tower change branch must use this state; phased skeleton flushes keep their original flow.");
+    def->multiline = true;
+    def->full_width = true;
+    def->height = 5;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionString(""));
+
     def = this->add("change_extrusion_role_gcode", coString);
     def->label = L("Change extrusion role G-code");
     def->tooltip = L("This gcode is inserted when the extrusion role is changed");
@@ -6819,7 +6947,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("bottom_fill_flush_layers", coInt);
     def->label = L("Bottom fill flush layers");
-    def->tooltip = L("When flushing into objects skeleton is enabled, force the bottom N object layers to purge on the prime tower before printing fill or skeleton, then skin and walls. This does not change bottom shell layers.");
+    def->tooltip = L("When flushing into objects skeleton is enabled, force the bottom N object layers to purge on the prime tower before printing skeleton, then walls in the configured order, then skin and surface fill. This does not change bottom shell layers.");
     def->sidetext = L("layers");
     def->min = 0;
     def->mode = comSimple;
@@ -6827,7 +6955,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("top_fill_flush_layers", coInt);
     def->label = L("Top fill flush layers");
-    def->tooltip = L("When flushing into objects skeleton is enabled, force the top N object layers to purge on the prime tower before printing fill or skeleton, then skin and walls. This does not change top shell layers.");
+    def->tooltip = L("When flushing into objects skeleton is enabled, force the top N object layers to purge on the prime tower before printing skeleton, then walls in the configured order, then skin and surface fill. This does not change top shell layers.");
     def->sidetext = L("layers");
     def->min = 0;
     def->mode = comSimple;
@@ -6840,6 +6968,14 @@ void PrintConfigDef::init_fff_params()
     def->min = 1;
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionFloatOrPercent(90, true));
+
+    def = this->add("no_prime_tower_retract_restart_extra", coFloat);
+    def->label = L("Extra length on restart without prime tower");
+    def->tooltip = L("When the prime tower is disabled, this additional length is added to the printer or filament extra length on restart after a material change. It has no effect when the prime tower is enabled.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloat(0.));
 
     def = this->add("flush_into_solid_skeleton", coBool);
     def->category = L("Flush options");
@@ -7032,6 +7168,11 @@ void PrintConfigDef::init_fff_params()
     def->max = 5.;
     def->set_default_value(new ConfigOptionFloat(2.));
 
+    def = this->add("prime_tower_toolchange_at_start", coBool);
+    def->label = L("In-tower filament change");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("prime_tower_corner_rib_length", coFloat);
     def->label = L("Bottom corner rib length");
     def->tooltip = L("Bottom side length of the square corner ribs on the square prime tower. The rib keeps its contact length with the wipe area and tapers outward to the blocks edges at the tower top. Set to 0 to use the perimeter line spacing.");
@@ -7039,6 +7180,12 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->min = 0.;
     def->set_default_value(new ConfigOptionFloat(10.));
+
+    def = this->add("prime_tower_fillet_wall", coBool);
+    def->label = L("Fillet wall");
+    def->tooltip = L("The wall of prime tower will fillet");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("wipe_tower_extra_flow", coPercent);
     def->label = L("Extra flow for purging");
@@ -7305,6 +7452,15 @@ void PrintConfigDef::init_fff_params()
                    " Otherwise, rectilinear pattern is used defaultly.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
+    def = this->add("detect_floating_vertical_shell", coBool);
+    def->label = L("Detect floating vertical shells");
+    def->category = L("Strength");
+    def->tooltip = L("Identify floating paths in narrow internal solid infill regions above sparse infill or internal voids, and print those paths at the bridge speed. "
+                     "Unmarked paths, or all paths when this option is disabled, use the vertical shell speed. "
+                     "Requires \"Detect narrow internal solid infill\" to be enabled.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
     // === Mixed Filament Configuration ===
     def = this->add("mixed_color_layer_height_a", coFloat);
     def->label = L("Dithering cadence height A");
@@ -8260,6 +8416,8 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
 
     // Ignore the following obsolete configuration keys:
     static std::set<std::string> ignore = {
+        // The old K3-only switch is superseded by the renamed wait option.
+        "wait_for_temperature_before_model",
         "acceleration", "scale", "rotate", "duplicate", "duplicate_grid",
         "bed_size",
         "print_center", "g0", "wipe_tower_per_color_wipe", 
@@ -8267,6 +8425,7 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         "tree_support_collision_resolution", "tree_support_with_infill",
         "max_volumetric_speed", "max_print_speed",
         "support_closing_radius",
+        "time_flush_extra_time",
         "remove_freq_sweep", "remove_bed_leveling", "remove_extrusion_calibration",
         "support_transition_line_width", "support_transition_speed", "bed_temperature", "bed_temperature_initial_layer",
         "can_switch_nozzle_type", "can_add_auxiliary_fan", "extra_flush_volume", "spaghetti_detector", "adaptive_layer_height",
@@ -8291,6 +8450,17 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
 // Don't convert single options here, implement such conversion in PrintConfigDef::handle_legacy() instead.
 void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
 {
+    // Migrate before inheritance/defaults. Partial region configs may not contain
+    // the global tower switch, so preserve the old setting for both modes.
+    if (!config.has("minimum_skeleton_infill_density"))
+        if (const auto* density = config.option<ConfigOptionPercent>("skeleton_infill_density"))
+            config.set_key_value("minimum_skeleton_infill_density", density->clone());
+
+    // Old K3 machine presets and standalone projects may lack the wait option.
+    if (!config.has("wait_for_temperature_after_toolchange") && config.has("printer_model") &&
+        creality::is_creality_k3_printer_from_string(config.opt_string("printer_model")))
+        config.set_key_value("wait_for_temperature_after_toolchange", new ConfigOptionBool(false));
+
     if (config.has("thumbnails")) {
         std::string extention;
         if (config.has("thumbnails_format")) {
@@ -8356,6 +8526,13 @@ DynamicPrintConfig* DynamicPrintConfig::new_from_defaults_keys(const std::vector
     auto *out = new DynamicPrintConfig();
     out->apply_only(FullPrintConfig::defaults(), keys);
     return out;
+}
+
+float configured_skeleton_infill_density_percent(const PrintConfig& print_config, const PrintRegionConfig& region_config)
+{
+    const double density = print_config.enable_prime_tower.value ?
+        region_config.skeleton_infill_density.value : region_config.minimum_skeleton_infill_density.value;
+    return std::clamp(float(density), 0.f, 100.f);
 }
 
 double min_object_distance(const ConfigBase &cfg)
@@ -8581,7 +8758,7 @@ void  handle_legacy_sla(DynamicPrintConfig &config)
 
 std::set<std::string> print_options_with_variant = {
     "initial_layer_speed", "initial_layer_infill_speed", "outer_wall_speed", "inner_wall_speed",
-    "small_perimeter_speed", "small_perimeter_threshold", "sparse_infill_speed", "internal_solid_infill_speed",
+    "small_perimeter_speed", "small_perimeter_threshold", "sparse_infill_speed", "internal_solid_infill_speed", "vertical_shell_speed",
     "top_surface_speed", "enable_overhang_speed", "overhang_1_4_speed", "overhang_2_4_speed",
     "overhang_3_4_speed", "overhang_4_4_speed", "overhang_totally_speed", "bridge_speed", "internal_bridge_speed", "gap_infill_speed",
     "support_speed", "support_interface_speed", "travel_speed", "travel_speed_z", "default_acceleration",
@@ -9912,7 +10089,7 @@ static std::map<t_custom_gcode_key, t_config_option_keys> s_CustomGcodeSpecificP
     {"before_layer_change_gcode",   {"layer_num", "layer_z", "max_layer_z"}},
     {"layer_change_gcode",          {"layer_num", "layer_z", "max_layer_z"}},
     {"timelapse_gcode",             {"layer_num", "layer_z", "max_layer_z"}},
-    {"change_filament_gcode",       {"layer_num", "layer_z", "max_layer_z", "next_extruder", "previous_extruder", "is_previous_extruder_last_use", "fan_speed",
+    {"change_filament_gcode",       {"time_flush_has_toolchange", "layer_num", "layer_z", "max_layer_z", "next_extruder", "previous_extruder", "is_previous_extruder_last_use", "fan_speed",
                                "first_flush_volume", "flush_into_skeleton", "flush_into_solid_skeleton", "flush_length", "flush_length_1", "flush_length_2", "flush_length_3", "flush_length_4","flush_length_5",
                                "new_filament_e_feedrate", "new_filament_temp", "new_retract_length",
                                "new_retract_length_toolchange", "old_filament_e_feedrate", "old_filament_temp", "old_retract_length",
@@ -9930,6 +10107,7 @@ static std::map<t_custom_gcode_key, t_config_option_keys> s_CustomGcodeSpecificP
       "wipe_tower_outer_wall_y" ,"x_after_toolchange",
       "y_after_toolchange",
       " z_after_toolchange "}},
+    {"time_flush_gcode",           {"time_flush_has_toolchange", "next_extruder", "new_filament_temp", "layer_num", "layer_z", "max_layer_z", "return_x", "return_y", "return_z", "current_tool", "time_flush_elapsed"}},
     {"change_extrusion_role_gcode", {"layer_num", "layer_z", "extrusion_role", "last_extrusion_role"}},
     {"printing_by_object_gcode",    {}},
     {"machine_pause_gcode",         {}},
@@ -9937,7 +10115,7 @@ static std::map<t_custom_gcode_key, t_config_option_keys> s_CustomGcodeSpecificP
     //Filament Gcode
     {"filament_start_gcode",        {"filament_extruder_id"}},
     {"filament_end_gcode",          {"layer_num", "layer_z", "max_layer_z", "filament_extruder_id"}},
-    {"tcr_rotated_gcode",           {"filament_end_gcode", "change_filament_gcode", "filament_start_gcode", "deretraction_from_wipe_tower_generator",
+    {"tcr_rotated_gcode",           {"time_flush_toolchange_gcode", "time_flush_toolchange_end_gcode", "filament_end_gcode", "change_filament_gcode", "filament_start_gcode", "deretraction_from_wipe_tower_generator",
                                      "layer_num", "layer_z", "max_layer_z", "next_extruder", "previous_extruder", "is_previous_extruder_last_use","fan_speed","first_flush_volume",
                                      "second_flush_volume","flush_length", "flush_length_1", "flush_length_2", "flush_length_3", "flush_length_4","flush_length_5",
                                      "new_filament_e_feedrate", "new_filament_temp", "new_retract_length",
@@ -10030,6 +10208,12 @@ CustomGcodeSpecificConfigDef::CustomGcodeSpecificConfigDef()
 
     new_def("filament_end_gcode", coString, "filament_end_gcode", "filament_end_gcode");
     new_def("change_filament_gcode", coString, "change_filament_gcode", "change_filament_gcode");
+    new_def("return_x", coFloat, "Return X", "X coordinate at the time flush trigger");
+    new_def("return_y", coFloat, "Return Y", "Y coordinate at the time flush trigger");
+    new_def("return_z", coFloat, "Return Z", "Z coordinate at the time flush trigger");
+    new_def("current_tool", coInt, "Current tool", "Tool active at the time flush trigger");
+    new_def("time_flush_has_toolchange", coBool, "Timed flush includes toolchange", "True when the timed flush also performs this filament change");
+    new_def("time_flush_elapsed", coFloat, "Time since flush", "Estimated seconds since the previous time flush");
     new_def("filament_start_gcode", coString, "filament_start_gcode", "filament_start_gcode");
     new_def("deretraction_from_wipe_tower_generator", coString, "deretraction_from_wipe_tower_generator", "deretraction_from_wipe_tower_generator");
 }

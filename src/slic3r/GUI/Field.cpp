@@ -253,6 +253,18 @@ void Field::initField()
 
 void Field::toggle(bool en) { en && !m_opt.readonly ? enable() : disable(); }
 
+bool Field::is_enabled()
+{
+    if (wxWindow* window = getWindow())
+        return window->IsEnabled();
+    if (wxSizer* sizer = getSizer()) {
+        for (wxSizerItem* item : sizer->GetChildren())
+            if (item->IsWindow())
+                return item->GetWindow()->IsEnabled();
+    }
+    return true;
+}
+
 wxString Field::get_tooltip_text(const wxString &default_string)
 {
 	wxString tooltip_text("");
@@ -770,7 +782,8 @@ void TextCtrl::BUILD() {
     auto temp = m_opt.multiline
         ? (wxWindow*)builder1.build(m_parent, wxID_ANY, "", wxDefaultPosition, size, wxTE_MULTILINE)
         : builder2.build(m_parent, "", "", "", wxDefaultPosition, size, wxTE_PROCESS_ENTER);
-    temp->SetLabel(_L(m_opt.sidetext));
+    // The generic "min" translation means "minimum". Keep the minute symbol literal.
+    temp->SetLabel(m_opt.sidetext == "min" ? wxString("min") : _L(m_opt.sidetext));
 	auto text_ctrl = m_opt.multiline ? ((TextInputCtrl *)temp)->text_ctrl : ((TextInput *) temp)->GetTextCtrl();
             // Use SetValue to initialize the visible text of the input control.
             // SetLabel does not reliably set the content for text-entry widgets.

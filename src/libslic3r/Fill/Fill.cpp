@@ -9,17 +9,21 @@
 #include "../Print.hpp"
 #include "../PrintConfig.hpp"
 #include "../Surface.hpp"
-#include "../AABBTreeLines.hpp"
+
+
 #include "../FDM/NoWipeTowerMaterialChange.hpp"
 
 #include "ExtrusionEntity.hpp"
 #include "Fill.hpp"
 #include "FillBase.hpp"
+#include "FillPlanePath.hpp"
 #include "FillRectilinear.hpp"
 #include "FillLightning.hpp"
 #include "FillCross.hpp"
 #include "FillQuarter.hpp"
 #include "FillConcentricInternal.hpp"
+#include "FillFloatingConcentric.hpp"
+#include "NarrowInfill.hpp"
 #include "FillTpmsD.hpp"
 #include "FillTpmsFK.hpp"
 #include "FillConcentric.hpp"
@@ -30,6 +34,18 @@ namespace Slic3r {
 static float lockedzag_skin_depth_for_layer_region(const LayerRegion& layerm, const Surface* surface = nullptr)
 {
     const PrintRegionConfig& region_config = layerm.region().config();
+    const Layer* layer = layerm.layer();
+    // Single-filament jobs do not enter multicolor packing. Native skin/skeleton
+    // infill must still release the unused protection band, so its skeleton is
+    // generated over the full fill area with the normal wall overlap.
+    if (region_config.sparse_infill_pattern.value == ipLockedZag &&
+        (surface == nullptr || surface->surface_type == stInternal) &&
+        layer != nullptr && layer->object() != nullptr && layer->object()->print() != nullptr &&
+        no_wipe_tower_single_filament_skin_disabled(*layer->object()->print()))
+        return 0.f;
+
+    // A confirmed zero disables skin on regions that received no purge volume.
+    // Read the plan before falling back to the provisional host-color depth.
     if (surface != nullptr) {
         if (const float* resolved_skin_mm = layerm.layer()->object()->print()->lockedzag_skin_infill_depth(layerm, *surface))
             return *resolved_skin_mm;
@@ -37,16 +53,33 @@ static float lockedzag_skin_depth_for_layer_region(const LayerRegion& layerm, co
         return *resolved_skin_mm;
     }
 
+    if (layer != nullptr && layer->object() != nullptr && layer->object()->print() != nullptr &&
+        no_wipe_tower_no_purge_mode_enabled(*layer->object()->print()) &&
+        (surface == nullptr || surface->surface_type == stInternal))
+        return no_wipe_tower_skin_infill_depth(layer->object()->print()->config(), region_config);
 
     return static_cast<float>(region_config.skin_infill_depth);
 }
 
 static float sparse_infill_density_for_surface(const LayerRegion& layerm, const Surface& surface)
 {
-    if (const float* resolved_density = layerm.layer()->object()->print()->layer_filament_wipe_packing_sparse_infill_density(layerm, surface))
-        return *resolved_density;
+    const PrintRegionConfig& region_config = layerm.region().config();
+    const Print* print = layerm.layer()->object()->print();
+    const bool skeleton_packing =
+        no_wipe_tower_no_purge_mode_enabled(*print) ||
+        flush_into_skeleton_packing_mode_enabled(*print);
+    const bool use_skeleton_floor = skeleton_packing &&
+        surface.surface_type == stInternal &&
+        !print->layer_filament_wipe_packing_force_plain_infill(layerm, surface);
+    const float skeleton_density = configured_skeleton_infill_density_percent(layerm.layer()->object()->print()->config(), region_config);
 
-    return static_cast<float>(layerm.region().config().sparse_infill_density);
+    if (const float* resolved_density = print->layer_filament_wipe_packing_sparse_infill_density(layerm, surface))
+        return use_skeleton_floor ? std::max(skeleton_density, *resolved_density) : *resolved_density;
+
+    if (use_skeleton_floor)
+        return skeleton_density;
+
+    return static_cast<float>(region_config.sparse_infill_density);
 }
 
 static InfillPattern no_wipe_tower_plain_sparse_infill_pattern(const PrintRegionConfig& region_config)
@@ -108,6 +141,8 @@ struct SurfaceFillParams
 	float			top_surface_speed = 0;
 	float			solid_infill_speed = 0;
 
+    // Keep regions with different floating-shell speed policies separate.
+    float           vertical_shell_speed = 0;
     float           infill_shift_step  = 0; // param for cross zag
     float           infill_rotate_step = 0; // param for zig zag to get cross texture
 
@@ -120,6 +155,8 @@ struct SurfaceFillParams
     bool symmetric_infill_y_axis = false;
     bool solid_skeleton_wipe_path = false;
     size_t solid_skeleton_start_corner = 0;
+    // Independently budgeted regions must not merge when their settings match.
+    size_t backpack_region = 0;
 
     // Params for Lateral honeycomb
     float infill_overhang_angle = 45.f;
@@ -152,6 +189,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(sparse_infill_speed);
 		RETURN_COMPARE_NON_EQUAL(top_surface_speed);
 		RETURN_COMPARE_NON_EQUAL(solid_infill_speed);
+        RETURN_COMPARE_NON_EQUAL(vertical_shell_speed);
         RETURN_COMPARE_NON_EQUAL(infill_shift_step);
         RETURN_COMPARE_NON_EQUAL(infill_rotate_step);
         RETURN_COMPARE_NON_EQUAL(lateral_lattice_angle_1);
@@ -160,6 +198,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(infill_lock_depth);
         RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, solid_skeleton_wipe_path);
         RETURN_COMPARE_NON_EQUAL(solid_skeleton_start_corner);
+        RETURN_COMPARE_NON_EQUAL(backpack_region);
         RETURN_COMPARE_NON_EQUAL(skin_infill_depth);
         RETURN_COMPARE_NON_EQUAL(infill_overhang_angle);
         RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, skin_pattern);
@@ -187,6 +226,7 @@ struct SurfaceFillParams
 				this->sparse_infill_speed	== rhs.sparse_infill_speed &&
 				this->top_surface_speed		== rhs.top_surface_speed &&
 				this->solid_infill_speed	== rhs.solid_infill_speed &&
+                this->vertical_shell_speed == rhs.vertical_shell_speed &&
                 this->infill_shift_step == rhs.infill_shift_step &&
                 this->infill_rotate_step == rhs.infill_rotate_step &&
                 this->lateral_lattice_angle_1		== rhs.lateral_lattice_angle_1 &&
@@ -194,6 +234,7 @@ struct SurfaceFillParams
 				this->infill_lock_depth      ==  rhs.infill_lock_depth &&
                 this->solid_skeleton_wipe_path == rhs.solid_skeleton_wipe_path &&
                 this->solid_skeleton_start_corner == rhs.solid_skeleton_start_corner &&
+                this->backpack_region == rhs.backpack_region &&
                 this->skin_infill_depth == rhs.skin_infill_depth &&
                 this->infill_overhang_angle == rhs.infill_overhang_angle &&
                 this->skin_pattern == rhs.skin_pattern &&
@@ -214,468 +255,6 @@ struct SurfaceFill {
 };
 
 
-// Detect narrow infill regions
-// Based on the anti-vibration algorithm from PrusaSlicer:
-// https://github.com/prusa3d/PrusaSlicer/blob/5dc04b4e8f14f65bbcc5377d62cad3e86c2aea36/src/libslic3r/Fill/FillEnsuring.cpp#L37-L273
-
-static coord_t _MAX_LINE_LENGTH_TO_FILTER() // 4 mm.
-{
-    return scaled<coord_t>(4.);
-}
-const constexpr size_t  MAX_SKIPS_ALLOWED = 2; // Skip means propagation through long line.
-const constexpr size_t  MIN_DEPTH_FOR_LINE_REMOVING = 5;
-
-struct LineNode
-{
-    struct State
-    {
-        // The total number of long lines visited before this node was reached.
-        // We just need the minimum number of all possible paths to decide whether we can remove the line or not.
-        int min_skips_taken = 0;
-        // The total number of short lines visited before this node was reached.
-        int total_short_lines = 0;
-        // Some initial line is touching some long line. This information is propagated to neighbors.
-        bool initial_touches_long_lines = false;
-        bool initialized = false;
-
-        void reset() {
-            this->min_skips_taken = 0;
-            this->total_short_lines = 0;
-            this->initial_touches_long_lines = false;
-            this->initialized = false;
-        }
-    };
-
-    explicit LineNode(const Line& line) : line(line) {}
-
-    Line                   line;
-    // Pointers to line nodes in the previous and the next section that overlap with this line.
-    std::vector<LineNode*> next_section_overlapping_lines;
-    std::vector<LineNode*> prev_section_overlapping_lines;
-
-    bool                   is_removed = false;
-
-    State                  state;
-
-    // Return true if some initial line is touching some long line and this information was propagated into the current line.
-    bool is_initial_line_touching_long_lines() const {
-        if (prev_section_overlapping_lines.empty())
-            return false;
-
-        for (LineNode* line_node : prev_section_overlapping_lines) {
-            if (line_node->state.initial_touches_long_lines)
-                return true;
-        }
-
-        return false;
-    }
-
-    // Return true if the current line overlaps with some long line in the previous section.
-    bool is_touching_long_lines_in_previous_layer() const {
-        if (prev_section_overlapping_lines.empty())
-            return false;
-
-        const auto MAX_LINE_LENGTH_TO_FILTER = _MAX_LINE_LENGTH_TO_FILTER();
-        for (LineNode* line_node : prev_section_overlapping_lines) {
-            if (!line_node->is_removed && line_node->line.length() >= MAX_LINE_LENGTH_TO_FILTER)
-                return true;
-        }
-
-        return false;
-    }
-
-    // Return true if the current line overlaps with some line in the next section.
-    bool has_next_layer_neighbours() const {
-        if (next_section_overlapping_lines.empty())
-            return false;
-
-        for (LineNode* line_node : next_section_overlapping_lines) {
-            if (!line_node->is_removed)
-                return true;
-        }
-
-        return false;
-    }
-};
-
-using LineNodes = std::vector<LineNode>;
-
-inline bool are_lines_overlapping_in_y_axes(const Line& first_line, const Line& second_line) {
-    return (second_line.a.y() <= first_line.a.y() && first_line.a.y() <= second_line.b.y())
-        || (second_line.a.y() <= first_line.b.y() && first_line.b.y() <= second_line.b.y())
-        || (first_line.a.y() <= second_line.a.y() && second_line.a.y() <= first_line.b.y())
-        || (first_line.a.y() <= second_line.b.y() && second_line.b.y() <= first_line.b.y());
-}
-
-bool can_line_note_be_removed(const LineNode& line_node) {
-    const auto MAX_LINE_LENGTH_TO_FILTER = _MAX_LINE_LENGTH_TO_FILTER();
-    return (line_node.line.length() < MAX_LINE_LENGTH_TO_FILTER)
-        && (line_node.state.total_short_lines > int(MIN_DEPTH_FOR_LINE_REMOVING)
-            || (!line_node.is_initial_line_touching_long_lines() && !line_node.has_next_layer_neighbours()));
-}
-
-// Remove the node and propagate its removal to the previous sections.
-void propagate_line_node_remove(const LineNode& line_node) {
-    std::queue<LineNode*> line_node_queue;
-    for (LineNode* prev_line : line_node.prev_section_overlapping_lines) {
-        if (prev_line->is_removed)
-            continue;
-
-        line_node_queue.emplace(prev_line);
-    }
-
-    for (; !line_node_queue.empty(); line_node_queue.pop()) {
-        LineNode& line_to_check = *line_node_queue.front();
-
-        if (can_line_note_be_removed(line_to_check)) {
-            line_to_check.is_removed = true;
-
-            for (LineNode* prev_line : line_to_check.prev_section_overlapping_lines) {
-                if (prev_line->is_removed)
-                    continue;
-
-                line_node_queue.emplace(prev_line);
-            }
-        }
-    }
-}
-
-// Filter out short extrusions that could create vibrations.
-static std::vector<Lines> filter_vibrating_extrusions(const std::vector<Lines>& lines_sections) {
-    // Initialize all line nodes.
-    std::vector<LineNodes> line_nodes_sections(lines_sections.size());
-    for (const Lines& lines_section : lines_sections) {
-        const size_t section_idx = &lines_section - lines_sections.data();
-
-        line_nodes_sections[section_idx].reserve(lines_section.size());
-        for (const Line& line : lines_section) {
-            line_nodes_sections[section_idx].emplace_back(line);
-        }
-    }
-
-    // Precalculate for each line node which line nodes in the previous and next section this line node overlaps.
-    for (auto curr_lines_section_it = line_nodes_sections.begin(); curr_lines_section_it != line_nodes_sections.end(); ++curr_lines_section_it) {
-        if (curr_lines_section_it != line_nodes_sections.begin()) {
-            const auto prev_lines_section_it = std::prev(curr_lines_section_it);
-            for (LineNode& curr_line : *curr_lines_section_it) {
-                for (LineNode& prev_line : *prev_lines_section_it) {
-                    if (are_lines_overlapping_in_y_axes(curr_line.line, prev_line.line)) {
-                        curr_line.prev_section_overlapping_lines.emplace_back(&prev_line);
-                    }
-                }
-            }
-        }
-
-        if (std::next(curr_lines_section_it) != line_nodes_sections.end()) {
-            const auto next_lines_section_it = std::next(curr_lines_section_it);
-            for (LineNode& curr_line : *curr_lines_section_it) {
-                for (LineNode& next_line : *next_lines_section_it) {
-                    if (are_lines_overlapping_in_y_axes(curr_line.line, next_line.line)) {
-                        curr_line.next_section_overlapping_lines.emplace_back(&next_line);
-                    }
-                }
-            }
-        }
-    }
-
-    const auto MAX_LINE_LENGTH_TO_FILTER = _MAX_LINE_LENGTH_TO_FILTER();
-    // Select each section as the initial lines section and propagate line node states from this initial lines section to the last lines section.
-    // During this propagation, we remove those lines that meet the conditions for its removal.
-    // When some line is removed, we propagate this removal to previous layers.
-    for (size_t initial_line_section_idx = 0; initial_line_section_idx < line_nodes_sections.size(); ++initial_line_section_idx) {
-        // Stars from non-removed short lines.
-        for (LineNode& initial_line : line_nodes_sections[initial_line_section_idx]) {
-            if (initial_line.is_removed || initial_line.line.length() >= MAX_LINE_LENGTH_TO_FILTER)
-                continue;
-
-            initial_line.state.reset();
-            initial_line.state.total_short_lines = 1;
-            initial_line.state.initial_touches_long_lines = initial_line.is_touching_long_lines_in_previous_layer();
-            initial_line.state.initialized = true;
-        }
-
-        // Iterate from the initial lines section until the last lines section.
-        for (size_t propagation_line_section_idx = initial_line_section_idx; propagation_line_section_idx < line_nodes_sections.size(); ++propagation_line_section_idx) {
-            // Before we propagate node states into next lines sections, we reset the state of all line nodes in the next line section.
-            if (propagation_line_section_idx + 1 < line_nodes_sections.size()) {
-                for (LineNode& propagation_line : line_nodes_sections[propagation_line_section_idx + 1]) {
-                    propagation_line.state.reset();
-                }
-            }
-
-            for (LineNode& propagation_line : line_nodes_sections[propagation_line_section_idx]) {
-                if (propagation_line.is_removed || !propagation_line.state.initialized)
-                    continue;
-
-                for (LineNode* neighbour_line : propagation_line.next_section_overlapping_lines) {
-                    if (neighbour_line->is_removed)
-                        continue;
-
-                    const bool is_short_line = neighbour_line->line.length() < MAX_LINE_LENGTH_TO_FILTER;
-                    const bool is_skip_allowed = propagation_line.state.min_skips_taken < int(MAX_SKIPS_ALLOWED);
-
-                    if (!is_short_line && !is_skip_allowed)
-                        continue;
-
-                    const int neighbour_total_short_lines = propagation_line.state.total_short_lines + int(is_short_line);
-                    const int neighbour_min_skips_taken = propagation_line.state.min_skips_taken + int(!is_short_line);
-
-                    if (neighbour_line->state.initialized) {
-                        // When the state of the node was previously filled, then we need to update data in such a way
-                        // that will maximize the possibility of removing this node.
-                        neighbour_line->state.min_skips_taken = std::max(neighbour_line->state.min_skips_taken, neighbour_total_short_lines);
-                        neighbour_line->state.min_skips_taken = std::min(neighbour_line->state.min_skips_taken, neighbour_min_skips_taken);
-
-                        // We will keep updating neighbor initial_touches_long_lines until it is equal to false.
-                        if (neighbour_line->state.initial_touches_long_lines) {
-                            neighbour_line->state.initial_touches_long_lines = propagation_line.state.initial_touches_long_lines;
-                        }
-                    }
-                    else {
-                        neighbour_line->state.total_short_lines = neighbour_total_short_lines;
-                        neighbour_line->state.min_skips_taken = neighbour_min_skips_taken;
-                        neighbour_line->state.initial_touches_long_lines = propagation_line.state.initial_touches_long_lines;
-                        neighbour_line->state.initialized = true;
-                    }
-                }
-
-                if (can_line_note_be_removed(propagation_line)) {
-                    // Remove the current node and propagate its removal to the previous sections.
-                    propagation_line.is_removed = true;
-                    propagate_line_node_remove(propagation_line);
-                }
-            }
-        }
-    }
-
-    // Create lines sections without filtered-out lines.
-    std::vector<Lines> lines_sections_out(line_nodes_sections.size());
-    for (const std::vector<LineNode>& line_nodes_section : line_nodes_sections) {
-        const size_t section_idx = &line_nodes_section - line_nodes_sections.data();
-
-        for (const LineNode& line_node : line_nodes_section) {
-            if (!line_node.is_removed) {
-                lines_sections_out[section_idx].emplace_back(line_node.line);
-            }
-        }
-    }
-
-    return lines_sections_out;
-}
-
-void split_solid_surface(size_t layer_id, const SurfaceFill &fill, ExPolygons &normal_infill, ExPolygons &narrow_infill)
-{
-    assert(fill.surface.surface_type == stInternalSolid);
-
-    switch (fill.params.pattern) {
-    case ipRectilinear:
-    case ipMonotonic:
-    case ipMonotonicLine:
-    case ipAlignedRectilinear:
-        // Only support straight line based infill
-        break;
-
-    default:
-        // For all other types, don't split
-        return;
-    }
-
-    Polygons normal_fill_areas;  // Areas that filled with normal infill
-
-    constexpr double connect_extrusions = true;
-
-    const coord_t scaled_spacing = scaled<coord_t>(fill.params.spacing);
-    double        distance_limit_reconnection = 2.0 * double(scaled_spacing);
-    double        squared_distance_limit_reconnection = distance_limit_reconnection * distance_limit_reconnection;
-    // Calculate infill direction, see Fill::_infill_direction
-    double        base_angle = fill.params.angle + float(M_PI / 2.);
-    // For pattern other than ipAlignedRectilinear, the angle are alternated
-    if (fill.params.pattern != ipAlignedRectilinear) {
-        size_t idx = layer_id / fill.surface.thickness_layers;
-        base_angle += (idx & 1) ? float(M_PI / 2.) : 0;
-    }
-    const double aligning_angle = -base_angle + PI;
-
-    for (const ExPolygon& expolygon : fill.expolygons) {
-        Polygons filled_area = to_polygons(expolygon);
-        polygons_rotate(filled_area, aligning_angle);
-        BoundingBox bb = get_extents(filled_area);
-
-        Polygons inner_area = intersection(filled_area, opening(filled_area, 2 * scaled_spacing, 3 * scaled_spacing));
-
-        inner_area = shrink(inner_area, scaled_spacing * 0.5 - scaled<double>(fill.params.overlap));
-
-        AABBTreeLines::LinesDistancer<Line> area_walls{ to_lines(inner_area) };
-
-        const size_t  n_vlines = (bb.max.x() - bb.min.x() + scaled_spacing - 1) / scaled_spacing;
-        const coord_t y_min = bb.min.y();
-        const coord_t y_max = bb.max.y();
-        Lines         vertical_lines(n_vlines);
-        for (size_t i = 0; i < n_vlines; i++) {
-            coord_t x = bb.min.x() + i * double(scaled_spacing);
-            vertical_lines[i].a = Point{ x, y_min };
-            vertical_lines[i].b = Point{ x, y_max };
-        }
-
-        if (!vertical_lines.empty()) {
-            vertical_lines.push_back(vertical_lines.back());
-            vertical_lines.back().a = Point{ coord_t(bb.min.x() + n_vlines * double(scaled_spacing) + scaled_spacing * 0.5), y_min };
-            vertical_lines.back().b = Point{ vertical_lines.back().a.x(), y_max };
-        }
-
-        std::vector<Lines> polygon_sections(n_vlines);
-
-        for (size_t i = 0; i < n_vlines; i++) {
-            const auto intersections = area_walls.intersections_with_line<true>(vertical_lines[i]);
-
-            for (int intersection_idx = 0; intersection_idx < int(intersections.size()) - 1; intersection_idx++) {
-                const auto& a = intersections[intersection_idx];
-                const auto& b = intersections[intersection_idx + 1];
-                if (area_walls.outside((a.first + b.first) / 2) < 0) {
-                    if (std::abs(a.first.y() - b.first.y()) > scaled_spacing) {
-                        polygon_sections[i].emplace_back(a.first, b.first);
-                    }
-                }
-            }
-        }
-
-        polygon_sections = filter_vibrating_extrusions(polygon_sections);
-
-        Polygons reconstructed_area{};
-        // reconstruct polygon from polygon sections
-        {
-            struct TracedPoly
-            {
-                Points lows;
-                Points highs;
-            };
-
-            std::vector<std::vector<Line>> polygon_sections_w_width = polygon_sections;
-            for (auto& slice : polygon_sections_w_width) {
-                for (Line& l : slice) {
-                    l.a -= Point{ 0.0, 0.5 * scaled_spacing };
-                    l.b += Point{ 0.0, 0.5 * scaled_spacing };
-                }
-            }
-
-            std::vector<TracedPoly> current_traced_polys;
-            for (const auto& polygon_slice : polygon_sections_w_width) {
-                std::unordered_set<const Line*> used_segments;
-                for (TracedPoly& traced_poly : current_traced_polys) {
-                    auto candidates_begin = std::upper_bound(polygon_slice.begin(), polygon_slice.end(), traced_poly.lows.back(),
-                        [](const Point& low, const Line& seg) { return seg.b.y() > low.y(); });
-                    auto candidates_end = std::upper_bound(polygon_slice.begin(), polygon_slice.end(), traced_poly.highs.back(),
-                        [](const Point& high, const Line& seg) { return seg.a.y() > high.y(); });
-
-                    bool segment_added = false;
-                    for (auto candidate = candidates_begin; candidate != candidates_end && !segment_added; candidate++) {
-                        if (used_segments.find(&(*candidate)) != used_segments.end()) {
-                            continue;
-                        }
-                        if (connect_extrusions && (traced_poly.lows.back() - candidates_begin->a).cast<double>().squaredNorm() <
-                            squared_distance_limit_reconnection) {
-                            traced_poly.lows.push_back(candidates_begin->a);
-                        }
-                        else {
-                            traced_poly.lows.push_back(traced_poly.lows.back() + Point{ scaled_spacing / 2, coord_t(0) });
-                            traced_poly.lows.push_back(candidates_begin->a - Point{ scaled_spacing / 2, 0 });
-                            traced_poly.lows.push_back(candidates_begin->a);
-                        }
-
-                        if (connect_extrusions && (traced_poly.highs.back() - candidates_begin->b).cast<double>().squaredNorm() <
-                            squared_distance_limit_reconnection) {
-                            traced_poly.highs.push_back(candidates_begin->b);
-                        }
-                        else {
-                            traced_poly.highs.push_back(traced_poly.highs.back() + Point{ scaled_spacing / 2, 0 });
-                            traced_poly.highs.push_back(candidates_begin->b - Point{ scaled_spacing / 2, 0 });
-                            traced_poly.highs.push_back(candidates_begin->b);
-                        }
-                        segment_added = true;
-                        used_segments.insert(&(*candidates_begin));
-                    }
-
-                    if (!segment_added) {
-                        // Zero or multiple overlapping segments. Resolving this is nontrivial,
-                        // so we just close this polygon and maybe open several new. This will hopefully happen much less often
-                        traced_poly.lows.push_back(traced_poly.lows.back() + Point{ scaled_spacing / 2, 0 });
-                        traced_poly.highs.push_back(traced_poly.highs.back() + Point{ scaled_spacing / 2, 0 });
-                        Polygon& new_poly = reconstructed_area.emplace_back(std::move(traced_poly.lows));
-                        new_poly.points.insert(new_poly.points.end(), traced_poly.highs.rbegin(), traced_poly.highs.rend());
-                        traced_poly.lows.clear();
-                        traced_poly.highs.clear();
-                    }
-                }
-
-                current_traced_polys.erase(std::remove_if(current_traced_polys.begin(), current_traced_polys.end(),
-                    [](const TracedPoly& tp) { return tp.lows.empty(); }),
-                    current_traced_polys.end());
-
-                for (const auto& segment : polygon_slice) {
-                    if (used_segments.find(&segment) == used_segments.end()) {
-                        TracedPoly& new_tp = current_traced_polys.emplace_back();
-                        new_tp.lows.push_back(segment.a - Point{ scaled_spacing / 2, 0 });
-                        new_tp.lows.push_back(segment.a);
-                        new_tp.highs.push_back(segment.b - Point{ scaled_spacing / 2, 0 });
-                        new_tp.highs.push_back(segment.b);
-                    }
-                }
-            }
-
-            // add not closed polys
-            for (TracedPoly& traced_poly : current_traced_polys) {
-                Polygon& new_poly = reconstructed_area.emplace_back(std::move(traced_poly.lows));
-                new_poly.points.insert(new_poly.points.end(), traced_poly.highs.rbegin(), traced_poly.highs.rend());
-            }
-        }
-
-        polygons_append(normal_fill_areas, reconstructed_area);
-    }
-
-    polygons_rotate(normal_fill_areas, -aligning_angle);
-
-    // Do the split
-    ExPolygons normal_fill_areas_ex = union_safety_offset_ex(normal_fill_areas);
-    ExPolygons narrow_fill_areas = diff_ex(fill.expolygons, normal_fill_areas_ex);
-
-    // Merge very small areas that is smaller than a single line width to the normal infill if they touches
-    for (auto iter = narrow_fill_areas.begin(); iter != narrow_fill_areas.end();) {
-        auto shrinked_expoly = offset_ex(*iter, -scaled_spacing * 0.5);
-        if (shrinked_expoly.empty()) {
-            // Too small! Check if it touches any normal infills
-            auto     expanede_exploy = offset_ex(*iter, scaled_spacing * 0.3);
-            Polygons normal_fill_area_clipped = ClipperUtils::clip_clipper_polygons_with_subject_bbox(normal_fill_areas_ex, get_extents(expanede_exploy));
-            auto     touch_check = intersection_ex(normal_fill_area_clipped, expanede_exploy);
-            if (!touch_check.empty()) {
-                normal_fill_areas_ex.emplace_back(*iter);
-                iter = narrow_fill_areas.erase(iter);
-                continue;
-            }
-        }
-        iter++;
-    }
-
-    if (narrow_fill_areas.empty()) {
-        // No split needed
-        return;
-    }
-
-    // Expand the normal infills a little bit to avoid gaps between normal and narrow infills
-    normal_infill = intersection_ex(offset_ex(normal_fill_areas_ex, scaled_spacing * 0.1), fill.expolygons);
-    narrow_infill = narrow_fill_areas;
-
-#ifdef DEBUG_SURFACE_SPLIT
-    {
-        BoundingBox bbox = get_extents(fill.expolygons);
-        bbox.offset(scale_(1.));
-        ::Slic3r::SVG svg(debug_out_path("surface_split_%d.svg", layer_id), bbox);
-        svg.draw(to_lines(fill.expolygons), "red", scale_(0.1));
-        svg.draw(normal_infill, "blue", 0.5);
-        svg.draw(narrow_infill, "green", 0.5);
-        svg.Close();
-    }
-#endif
-}
 
 struct LockedZagSimulationOverride
 {
@@ -685,23 +264,14 @@ struct LockedZagSimulationOverride
 
 static float layer_filament_wipe_skin_depth_mm(const LayerRegion& layer_region)
 {
-    const PrintRegionConfig& region_config = layer_region.region().config();
-    const float configured_depth = static_cast<float>(region_config.skin_infill_depth);
-    if (configured_depth > EPSILON)
-        return configured_depth;
-
+    // Measure a prospective receiver with its required protection band. The
+    // confirmed plan may remove skin from unused regions, but that extra area
+    // must not overestimate the capacity of a region that will need skin.
     const Layer* layer = layer_region.layer();
-    if (layer == nullptr || layer->object() == nullptr || layer->object()->print() == nullptr)
-        return 0.f;
-
-    const PrintConfig& print_config = layer->object()->print()->config();
-    if (print_config.nozzle_diameter.values.empty())
-        return 0.f;
-
-    const unsigned int extruder = layer_region.region().extruder(frInfill);
-    const size_t nozzle_idx = std::min<size_t>(get_physical_nozzle_index(print_config, extruder > 0 ? extruder - 1 : 0),
-                                               print_config.nozzle_diameter.values.size() - 1);
-    return float(2. * print_config.nozzle_diameter.get_at(nozzle_idx));
+    if (layer != nullptr && layer->object() != nullptr && layer->object()->print() != nullptr &&
+        no_wipe_tower_no_purge_mode_enabled(*layer->object()->print()))
+        return no_wipe_tower_skin_infill_depth(layer->object()->print()->config(), layer_region.region().config());
+    return std::max(0.f, static_cast<float>(layer_region.region().config().skin_infill_depth));
 }
 
 std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_param,
@@ -720,8 +290,9 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
     const size_t solid_skeleton_protected_layers = 2;
     const bool solid_skeleton_protected_layer = layer.id() < solid_skeleton_protected_layers;
     const bool solid_skeleton_mode = layer.object()->print()->has_prime_volume_solid_skeleton() && !solid_skeleton_protected_layer;
+    const bool no_wipe_tower_no_purge_mode = no_wipe_tower_no_purge_mode_enabled(*layer.object()->print());
     const bool skeleton_packing_mode = flush_into_skeleton_packing_mode_enabled(*layer.object()->print());
-    const bool force_locked_zag_mode = solid_skeleton_mode || skeleton_packing_mode;
+    const bool force_locked_zag_mode = solid_skeleton_mode || no_wipe_tower_no_purge_mode || skeleton_packing_mode;
     const size_t solid_skeleton_start_corner = solid_skeleton_mode ? ((layer.id() >= solid_skeleton_protected_layers ? layer.id() - solid_skeleton_protected_layers : 0) % 4) : 0;
 
 	auto append_flow_param = [](std::map<Flow, ExPolygons> &flow_params, Flow flow, const ExPolygon &exp) {
@@ -758,7 +329,9 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     (surface.is_top() ? frTopSolidInfill : (surface.is_solid() ? frSolidInfill : frInfill));
 		        bool     is_bridge 	    = !simulate_solid_as_sparse && layer.id() > 0 && surface.is_bridge();
 		        params.extruder 	 = layerm.region().extruder(extrusion_role);
-                const bool no_wipe_tower_plain_infill = !simulate_wipe_skeleton && skeleton_packing_mode &&
+                const bool no_wipe_tower_plain_infill = !simulate_wipe_skeleton &&
+                    !(no_wipe_tower_no_purge_mode && region_config.locked_skin_infill_pattern.value == ipConcentric) &&
+                    (no_wipe_tower_no_purge_mode || skeleton_packing_mode) &&
                     surface.surface_type == stInternal &&
                     layer.object()->print()->layer_filament_wipe_packing_force_plain_infill(layerm, surface);
                 const InfillPattern sparse_pattern = no_wipe_tower_plain_infill ?
@@ -766,8 +339,9 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 params.pattern    = simulate_wipe_skeleton ? ipLockedZag :
                                     ((force_locked_zag_mode && !no_wipe_tower_plain_infill) ? ipLockedZag : sparse_pattern);
 		        params.density       = simulate_wipe_skeleton ?
-                    std::max(float(region_config.sparse_infill_density.value), simulation->skeleton_density_percent) :
+                    std::max(configured_skeleton_infill_density_percent(layerm.layer()->object()->print()->config(), region_config), simulation->skeleton_density_percent) :
                     sparse_infill_density_for_surface(layerm, surface);
+                params.backpack_region = no_wipe_tower_no_purge_mode && surface.surface_type == stInternal ? region_id + 1 : 0;
                 params.multiline     = int(region_config.fill_multiline);
                 params.lateral_lattice_angle_1 = region_config.lateral_lattice_angle_1;
                 params.lateral_lattice_angle_2 = region_config.lateral_lattice_angle_2;
@@ -782,10 +356,12 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     params.skin_infill_depth = scale_(simulate_wipe_skeleton ?
                         layer_filament_wipe_skin_depth_mm(layerm) :
                         lockedzag_skin_depth_for_layer_region(layerm, &surface));
+                    params.skin_pattern      = region_config.locked_skin_infill_pattern.value;
+                    params.skeleton_pattern  = solid_skeleton_mode ? ipAlignedRectilinear :
+                                                                          region_config.locked_skeleton_infill_pattern.value;
                     // Keep the configured skin pattern when flushing into the skeleton.
                     // Only the hidden skeleton pattern is specialized for this mode.
                     const bool flush_into_skeleton = object_config.flush_into_skeleton.value;
-                    params.skin_pattern = region_config.locked_skin_infill_pattern.value;
                     params.skeleton_pattern = flush_into_skeleton
                         ? ipGrid
                         : (solid_skeleton_mode ? ipAlignedRectilinear :
@@ -878,8 +454,11 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         params.sparse_infill_speed = region_config.sparse_infill_speed.get_at(nozzle_idx);
                     else if (params.extrusion_role == erTopSolidInfill)
                         params.top_surface_speed = region_config.top_surface_speed.get_at(nozzle_idx);
-                    else if (params.extrusion_role == erSolidInfill)
+                    else if (params.extrusion_role == erSolidInfill) {
                         params.solid_infill_speed = region_config.internal_solid_infill_speed.get_at(nozzle_idx);
+                        params.vertical_shell_speed = float(nozzle_variant_abs_value(
+                            region_config.vertical_shell_speed, nozzle_idx, params.solid_infill_speed));
+                    }
                 }
 				// Calculate flow spacing for infill pattern generation.
 		        if ((surface.is_solid() && !simulate_solid_as_sparse) || is_bridge) {
@@ -912,12 +491,15 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 					// add skeleton flow
 					append_flow_param(lock_param.skeleton_flow_params, skeleton_flow, surface.expolygon);
 
-                    // A purge skeleton is dimensioned from purge volume and must be
-					// solid. Normal LockedZag keeps its configured skeleton density.
-					append_density_param(lock_param.skeleton_density_params,
-                        solid_skeleton_mode ? 1.f : float(0.01 * region_config.skeleton_infill_density),
+                    // Keep exactly one skeleton density per surface. In no-tower packing
+                    // modes params.density is the planner's final density; appending it
+                    // in addition to the configured density would generate two overlapping
+                    // skeleton grids whenever the values differ.
+                    append_density_param(lock_param.skeleton_density_params,
+                        solid_skeleton_mode ? 1.f :
+                        (no_wipe_tower_no_purge_mode ? float(0.01 * params.density) :
+                                                          0.01f * configured_skeleton_infill_density_percent(object->print()->config(), region_config)),
                         surface.expolygon);
-
                     append_density_param(lock_param.skin_density_params,
                                          float(0.01 * region_config.skin_infill_density),
                                          surface.expolygon);
@@ -1060,42 +642,54 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 		}
     }
 
-	// BBS: detect narrow internal solid infill area and use ipConcentricInternal pattern instead
-	if (layer.object()->config().detect_narrow_internal_solid_infill) {
-		size_t surface_fills_size = surface_fills.size();
-		for (size_t i = 0; i < surface_fills_size; i++) {
-			if (surface_fills[i].surface.surface_type != stInternalSolid)
-				continue;
+    if (layer.object()->config().detect_narrow_internal_solid_infill) {
+        ExPolygons lower_internal_areas;
+        if (layer.lower_layer != nullptr)
+            for (const LayerRegion* region : layer.lower_layer->regions())
+                append(lower_internal_areas, to_expolygons(
+                    region->fill_surfaces.filter_by_types({stInternal, stInternalVoid})));
 
-			ExPolygons normal_infill;
-            ExPolygons narrow_infill;
-            split_solid_surface(layer.id(), surface_fills[i], normal_infill, narrow_infill);
+        std::vector<SurfaceFill> classified;
+        classified.reserve(surface_fills.size());
+        for (SurfaceFill& fill : surface_fills) {
+            // Material-packing simulations may intentionally use sparse flow for
+            // solid surfaces. They are not printable internal-solid fill tasks.
+            if (fill.surface.surface_type != stInternalSolid || fill.params.extrusion_role != erSolidInfill) {
+                classified.emplace_back(std::move(fill));
+                continue;
+            }
 
-			if (narrow_infill.empty()) {
-				// BBS: has no narrow expolygon
-				continue;
-			} else if (normal_infill.empty()) {
-				// BBS: all expolygons are narrow, directly change the fill pattern
-				surface_fills[i].params.pattern = ipConcentricInternal;
-			}
-			else {
-				// BBS: some expolygons are narrow, spilit surface_fills[i] and rearrange the expolygons
-				params = surface_fills[i].params;
-				params.pattern = ipConcentricInternal;
-				surface_fills.emplace_back(params);
-				surface_fills.back().region_id = surface_fills[i].region_id;
-				surface_fills.back().surface.surface_type = stInternalSolid;
-				surface_fills.back().surface.thickness = surface_fills[i].surface.thickness;
-                surface_fills.back().region_id_group       = surface_fills[i].region_id_group;
-                surface_fills.back().no_overlap_expolygons = surface_fills[i].no_overlap_expolygons;
-			    // BBS: move the narrow expolygons to new surface_fills.back();
-			    surface_fills.back().expolygons = std::move(narrow_infill);
-			    // BBS: delete the narrow expolygons from old surface_fills
-                surface_fills[i].expolygons = std::move(normal_infill);
-			}
-		}
-	}
-
+            ExPolygons regular, concentric, floating;
+            for (ExPolygon& area : fill.expolygons) {
+                switch (classify_narrow_infill(area, lower_internal_areas)) {
+                case NarrowInfillType::Regular:    regular.emplace_back(std::move(area)); break;
+                case NarrowInfillType::Concentric: concentric.emplace_back(std::move(area)); break;
+                case NarrowInfillType::Floating:   floating.emplace_back(std::move(area)); break;
+                }
+            }
+            fill.expolygons.clear();
+            const auto add_group = [&](ExPolygons&& areas, NarrowInfillType type) {
+                if (areas.empty())
+                    return;
+                // Copy the full task, retaining material, thickness and CP's
+                // no-overlap/region-group metadata; only change its dispatch.
+                SurfaceFill group = fill;
+                group.expolygons = std::move(areas);
+                if (type == NarrowInfillType::Concentric)
+                    group.params.pattern = ipConcentricInternal;
+                else if (type == NarrowInfillType::Floating) {
+                    group.params.pattern = ipFloatingConcentric;
+                    group.params.extrusion_role = erFloatingVerticalShell;
+                    group.surface.surface_type = stFloatingVerticalShell;
+                }
+                classified.emplace_back(std::move(group));
+            };
+            add_group(std::move(regular), NarrowInfillType::Regular);
+            add_group(std::move(concentric), NarrowInfillType::Concentric);
+            add_group(std::move(floating), NarrowInfillType::Floating);
+        }
+        surface_fills = std::move(classified);
+    }
 	return surface_fills;
 }
 
@@ -1243,12 +837,13 @@ LockedZagSkeletonSimulation::LockedZagSkeletonSimulation(const Layer& layer, boo
         if (!cached_surface.parts.empty())
             m_impl->surfaces.emplace_back(std::move(cached_surface));
     }
+
 }
 
 LockedZagSkeletonSimulation::~LockedZagSkeletonSimulation() = default;
 
 LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
-    float skeleton_density_percent) const
+    float skeleton_density_percent, const LayerRegion* only_region) const
 {
     LockedZagSkeletonMetricsByRegion result;
     if (!m_impl || m_impl->layer == nullptr)
@@ -1261,7 +856,7 @@ LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
 
     for (const LockedZagCachedSurface& cached_surface : m_impl->surfaces) {
         const LayerRegion* layer_region = cached_surface.layer_region;
-        if (layer_region == nullptr)
+        if (layer_region == nullptr || (only_region != nullptr && layer_region != only_region))
             continue;
 
         std::unique_ptr<Fill> skeleton_f(
@@ -1281,7 +876,7 @@ LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
         skeleton_f->link_max_length = 0;
         skeleton_f->loop_clipping   = coord_t(scale_(layer_region->region().config().seam_gap.get_abs_value(
             cached_surface.params.flow.nozzle_diameter())));
-        if (cached_surface.params.solid_skeleton_wipe_path)
+        if (print_config.flush_into_solid_skeleton.value || cached_surface.params.solid_skeleton_wipe_path)
             // LockedZag adds another 90 degrees to the skeleton pattern.
             skeleton_f->angle = float(M_PI / 2.);
 
@@ -1410,6 +1005,7 @@ LockedZagSkeletonMetricsByRegion simulate_layer_filament_wipe_locked_zag(
         params.locked_zag = true;
         params.infill_lock_depth = surface_fill.params.infill_lock_depth;
         params.skin_infill_depth = surface_fill.params.skin_infill_depth;
+        params.skin_inside_out = no_wipe_tower_no_purge_mode_enabled(*layer.object()->print());
         filler->set_lock_region_param(lock_param);
         filler->set_skin_and_skeleton_pattern(surface_fill.params.skin_pattern,
                                               surface_fill.params.skeleton_pattern);
@@ -1436,12 +1032,17 @@ LockedZagSkeletonMetricsByRegion simulate_layer_filament_wipe_locked_zag(
 
         LockedZagSkeletonMetrics& metrics = result[layer_region];
         for (const ExtrusionEntity* entity : simulated_entities.entities) {
-            if (entity == nullptr || entity->role() != erInternalInfill)
+            if (entity == nullptr)
                 continue;
-            Polylines skeleton_polylines;
-            entity->collect_polylines(skeleton_polylines);
-            for (const Polyline& polyline : skeleton_polylines)
-                metrics.trajectory_length_mm += unscale<double>(polyline.length());
+            // Skin is a protective model feature, never purge capacity.
+            if (entity->role() != erInternalInfill)
+                continue;
+            Polylines paths;
+            entity->collect_polylines(paths);
+            double path_length_mm = 0.;
+            for (const Polyline& polyline : paths)
+                path_length_mm += unscale<double>(polyline.length());
+            metrics.trajectory_length_mm += path_length_mm;
             metrics.extrusion_volume_mm3 += entity->total_volume();
         }
     }
@@ -1470,9 +1071,63 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 }
 #endif
 
+struct FloatingShellSupport
+{
+    ExPolygons unsupported_areas;
+    Polygons sparse_footprints;
+};
+
+static FloatingShellSupport floating_shell_support(const Layer& layer, const Point& offset)
+{
+    FloatingShellSupport result;
+    const Layer* lower = layer.lower_layer;
+    if (lower == nullptr)
+        return result;
+
+    for (const LayerRegion* region : lower->regions())
+        append(result.unsupported_areas, to_expolygons(
+            region->fill_surfaces.filter_by_types({stInternal, stInternalVoid})));
+    result.unsupported_areas = shrink_ex(union_ex(result.unsupported_areas), SCALED_EPSILON);
+
+    // The existing bridge-anchoring helper subtracts raft layers, whereas CP's
+    // printed infill uses the absolute layer id. Do not use a shifted pattern
+    // as an anchor; the area mask still provides conservative supported starts.
+    if (lower->object()->get_layer(0)->id() != 0)
+        return result;
+
+    LockRegionParam unused_lock_params;
+    const std::vector<SurfaceFill> lower_fills = group_fills(*lower, unused_lock_params);
+    for (const SurfaceFill& fill : lower_fills) {
+        // These patterns require generator context or CP-specific parameters
+        // that the anchoring helper does not reproduce. Keep area-based support
+        // rather than presenting approximate lines as reliable footholds.
+        switch (fill.params.pattern) {
+        case ipAdaptiveCubic: case ipSupportCubic: case ipLightning:
+        case ipField: case ipLockedZag: case ipZigZag: case ipCrossZag:
+        case ipGradualTpmsG: case ipGradualTpmsD: case ipGradualTpmsFK:
+            return result;
+        default: break;
+        }
+    }
+    if (lower->regions().empty())
+        return result;
+    double reference_width = 0.;
+    for (const LayerRegion* region : lower->regions())
+        reference_width += region->flow(frInfill).scaled_width();
+    reference_width /= lower->regions().size();
+    const Polylines lines = lower->generate_sparse_infill_polylines_for_anchoring(nullptr, nullptr, nullptr, offset);
+    result.sparse_footprints = union_(Slic3r::offset(lines, float(reference_width / 2.)));
+    return result;
+}
+
 // friend to Layer
 void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree, const Point offset, FillLightning::Generator* lightning_generator)
 {
+    const auto check_cancel = [print = this->object()->print()] {
+        if (print->canceled())
+            throw CanceledException();
+    };
+    check_cancel();
 	for (LayerRegion *layerm : m_regions)
 	{
 		layerm->fills.clear();
@@ -1495,9 +1150,12 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 	}
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
+    std::unique_ptr<FloatingShellSupport> floating_support;
     for (SurfaceFill &surface_fill : surface_fills) {
         // Create the filler object.
         std::unique_ptr<Fill> f = std::unique_ptr<Fill>(Fill::new_from_type(surface_fill.params.pattern));
+        if (auto *hilbert = dynamic_cast<FillHilbertCurve *>(f.get()))
+            hilbert->set_cancel_callback(check_cancel);
         f->set_bounding_box(bbox);
         f->set_bounding_box_height(this->object()->height());
         f->layer_id = this->id();
@@ -1515,6 +1173,13 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         }
         f->print_config        = &this->object()->print()->config();
         f->print_object_config = &this->object()->config();
+        if (surface_fill.params.pattern == ipFloatingConcentric) {
+            if (!floating_support)
+                floating_support = std::make_unique<FloatingShellSupport>(floating_shell_support(*this, offset));
+            auto* floating = static_cast<FillFloatingConcentric*>(f.get());
+            floating->lower_layer_unsupport_areas = floating_support->unsupported_areas;
+            floating->lower_sparse_polys = floating_support->sparse_footprints;
+        }
         //this->object()->con
 
         LayerRegion* layerm = this->m_regions[surface_fill.region_id];
@@ -1568,7 +1233,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         params.anchor_length     = surface_fill.params.anchor_length;
 		params.anchor_length_max = surface_fill.params.anchor_length_max;
 		params.resolution        = resolution;
-        params.use_arachne       = surface_fill.params.pattern == ipConcentric || surface_fill.params.pattern == ipConcentricInternal;
+        params.use_arachne       = surface_fill.params.pattern == ipConcentric || surface_fill.params.pattern == ipConcentricInternal || surface_fill.params.pattern == ipFloatingConcentric;
         params.layer_height      = layerm->layer()->height;
         params.lateral_lattice_angle_1   = surface_fill.params.lateral_lattice_angle_1;
         params.lateral_lattice_angle_2   = surface_fill.params.lateral_lattice_angle_2;
@@ -1767,6 +1432,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 			params.locked_zag = true;
             params.infill_lock_depth = surface_fill.params.infill_lock_depth;
             params.skin_infill_depth = surface_fill.params.skin_infill_depth;
+            params.skin_inside_out = no_wipe_tower_no_purge_mode_enabled(*this->object()->print());
             f->set_lock_region_param(lock_param);
             f->set_skin_and_skeleton_pattern(surface_fill.params.skin_pattern, surface_fill.params.skeleton_pattern);
         }
@@ -1785,6 +1451,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 		if (surface_fill.params.pattern == ipGrid)
 			params.can_reverse = false;
 		for (ExPolygon& expoly : surface_fill.expolygons) {
+            check_cancel();
 
       f->no_overlap_expolygons = intersection_ex(surface_fill.no_overlap_expolygons, ExPolygons() = {expoly}, ApplySafetyOffset::Yes);
             if (params.symmetric_infill_y_axis) {
@@ -1803,6 +1470,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
 				m_regions[surface_fill.region_id]->fills.entities);
+            check_cancel();
 		}
     }
 
@@ -1854,6 +1522,7 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(FillAdaptive::Oc
         case ipCount: continue; break;
         case ipSupportBase: continue; break;
         case ipConcentricInternal: continue; break;
+        case ipFloatingConcentric: continue; break;
         case ipLightning:
         case ipCross:
         case ipCross3d:

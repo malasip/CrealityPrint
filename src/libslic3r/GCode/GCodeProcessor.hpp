@@ -9,6 +9,8 @@
 #include "PathologicalSegmentProbe.hpp"
 
 #include <cstdint>
+#include <map>
+#include <unordered_map>
 #include <array>
 #include <vector>
 #include <mutex>
@@ -566,6 +568,21 @@ enum class PathologicalProbeLifecycle {
         void  unlock() const { result_mutex.unlock(); }
     };
 
+    // Creality: per-object record for the EXCLUDE_OBJECT_ID_BLOCK trailing block (Klipper exclude-object).
+    // id/name are provided by the exporter; END_POS and END_OFFSET are collected inside GCodeProcessor:
+    //   - end_pos:    last valid forward-extrusion endpoint, captured during the move-analysis pass.
+    //   - end_offset: byte offset of the '\n' terminating the object's last EXCLUDE_OBJECT_END line,
+    //                 captured during the final output pass.
+    struct ExcludeObjectEndInfo
+    {
+        int           id             = -1;              // object id, matches "; OBJECT_ID:" and the pick image (ModelInstance::get_labeled_id())
+        std::string   name;                             // instance name, identical to EXCLUDE_OBJECT_START/END NAME=
+        Vec3d         end_pos        = Vec3d::Zero();   // last valid forward-extrusion endpoint in machine coordinates
+        std::uint64_t end_offset     = 0;               // byte offset of the '\n' terminating the object's last EXCLUDE_OBJECT_END line
+        bool          has_end_pos    = false;
+        bool          has_end_offset = false;
+    };
+
     class GCodeProcessor
     {
         static const std::vector<std::string> Reserved_Tags;
@@ -935,12 +952,13 @@ enum class PathologicalProbeLifecycle {
             // Simulates firmware st_synchronize() for legacy planner-backed firmware.
             void simulate_st_synchronize_legacy(float additional_time = 0.0f, bool count_as_flush = false);
             // Simulates firmware st_synchronize() for Klipper queue-backed timing.
-            void simulate_st_synchronize_klipper(float additional_time = 0.0f, bool count_as_flush = false);
+            void simulate_st_synchronize_klipper(unsigned int layer_id, float additional_time = 0.0f, bool count_as_flush = false);
             void calculate_time(size_t keep_last_n_blocks = 0);
             // Active Klipper path: solve queue_ and account the flushed prefix without copying it to runtime.blocks.
             void flush_time_klipper(bool lazy);
+            double elapsed_time_klipper() const;
             // Final Klipper drain. Klipper motion must be fully owned by queue_, never runtime.blocks.
-            void finalize_time_klipper();
+            void finalize_time_klipper(unsigned int layer_id);
 
             bool add_move(TimeBlock&& move);
             bool should_flush() const;
@@ -948,13 +966,13 @@ enum class PathologicalProbeLifecycle {
         private:
             void accumulate_print_start_init_time(double block_time);
             void update_print_start_tracker(double block_time, float extruder_e);
-            // Handles pending additional time when there is no motion block to attach it to.
-            void calculate_time_klipper_additional_time();
+            // Attribute synchronization time to the logical layer containing the command.
+            void calculate_time_klipper_additional_time(unsigned int current_layer_id);
             // Shared accumulator for finalized Klipper blocks from queue_.
             void account_klipper_blocks(std::vector<TimeBlock>::const_iterator begin,
                                         std::vector<TimeBlock>::const_iterator end);
             // Runs ACCEL_TO_DECEL lookahead and returns the stable queue_ prefix length.
-            size_t flush_accel_to_decel(bool lazy);
+            static size_t solve_accel_to_decel(std::vector<TimeBlock>& queue, bool lazy);
 
             // Current active canonical motion lookahead queue of Klipper.
             std::vector<TimeBlock> queue_;
@@ -1032,7 +1050,7 @@ enum class PathologicalProbeLifecycle {
             void process_support_cache(GCodeProcessor* processor);
             void process_total_volume_cache(GCodeProcessor* processor);
 
-            void update_flush_per_filament(size_t extrude_id, float flush_length);
+            void update_flush_per_filament(size_t extrude_id, double flush_volume);
             void process_role_cache(GCodeProcessor* processor);
             void process_caches(GCodeProcessor* processor);
 
@@ -1199,6 +1217,7 @@ enum class PathologicalProbeLifecycle {
         bool m_wipe_tower;
         bool m_has_extruded = false;
         float m_remaining_volume;
+        std::optional<double> m_klipper_flush_net_volume;
         bool m_manual_filament_change;
 
         // creality
@@ -1307,6 +1326,12 @@ enum class PathologicalProbeLifecycle {
         Print* m_print{ nullptr };
 
         GCodeProcessorResult m_result;
+        // Creality: EXCLUDE_OBJECT_ID_BLOCK data, filled entirely inside GCodeProcessor.
+        static constexpr size_t                 InvalidExcludeObjectIndex = static_cast<size_t>(-1);
+        std::vector<ExcludeObjectEndInfo>       m_exclude_object_end_infos;
+        std::unordered_map<int, size_t>         m_exclude_object_id_to_index;   // object id -> index, used to collect END_POS during the analysis pass
+        std::map<std::string, size_t>           m_exclude_object_name_to_index; // object name -> index, used to collect END_OFFSET during final output
+        size_t                                  m_exclude_object_current_index = InvalidExcludeObjectIndex; // cached index of the current object, updated on "; OBJECT_ID:"
         static unsigned int s_result_id;
 
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
@@ -1342,6 +1367,21 @@ enum class PathologicalProbeLifecycle {
         const GCodeProcessorResult& get_result() const { return m_result; }
         GCodeProcessorResult& result() { return m_result; }
         GCodeProcessorResult&& extract_result() { return std::move(m_result); }
+        // Creality: register the id/name mapping before the body is analyzed, so END_POS can be collected during parsing.
+        void set_exclude_object_end_infos(const std::vector<ExcludeObjectEndInfo>& infos) {
+            m_exclude_object_end_infos = infos;
+            m_exclude_object_id_to_index.clear();
+            m_exclude_object_name_to_index.clear();
+            for (size_t i = 0; i < m_exclude_object_end_infos.size(); ++i) {
+                m_exclude_object_id_to_index.emplace(m_exclude_object_end_infos[i].id, i);
+                m_exclude_object_name_to_index.emplace(m_exclude_object_end_infos[i].name, i);
+            }
+            m_exclude_object_current_index = InvalidExcludeObjectIndex;
+        }
+        // line excludes its terminating LF. end_offset is the absolute byte offset
+        // of that LF, or the output size for the legacy unterminated-last-line case.
+        bool process_exclude_object_output_line(std::string_view line, std::uint64_t end_offset);
+        std::string build_exclude_object_id_block() const;
 
         // Load a G-code into a stand-alone G-code viewer.
         // throws CanceledException through print->throw_if_canceled() (sent by the caller as callback).
@@ -1374,6 +1414,17 @@ enum class PathologicalProbeLifecycle {
 
         // Streaming interface, for processing G-codes just generated by PrusaSlicer in a pipelined fashion.
         void initialize(const std::string& filename);
+        struct TimeFlushSnapshot {
+            std::array<double, 4> coordinate;
+            std::array<double, 4> origin;
+            unsigned int tool;
+            bool absolute_xyz;
+            bool absolute_e;
+            bool millimeters;
+            bool model_motion;
+        };
+        TimeFlushSnapshot time_flush_snapshot() const;
+        double time_at_tower_change();
         void process_buffer(const std::string& buffer);
         // Validate that motion commands written to disk match the parsed command sequence.
         void record_written_line(std::string_view line);
@@ -1640,6 +1691,7 @@ enum class PathologicalProbeLifecycle {
         int   get_filament_vitrification_temperature(size_t extrude_id);
         void process_custom_gcode_time(CustomGCode::Type code);
         void process_filaments(CustomGCode::Type code);
+        void commit_klipper_flush_volume();
 
         // Simulates firmware st_synchronize() call
         void simulate_st_synchronize(float additional_time = 0.0f, bool force_flush_time = false);

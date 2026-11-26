@@ -513,8 +513,12 @@ bool OptionsGroup::activate(std::function<void()> throw_if_canceled/* = [](){}*/
             if (title.IsEmpty()) {
                 stl->Hide();
             } else {
-			    sizer->Add(stl, 0, wxEXPAND);
-			    sizer->AddSpacer(5);
+                sizer->Add(stl, 0, wxEXPAND);
+                sizer->AddSpacer(5);
+                if (m_header_widget) {
+                    if (wxSizer* header_widget = m_header_widget(m_parent))
+                        sizer->Add(header_widget, 0, wxEXPAND | wxBOTTOM, m_parent->FromDIP(4));
+                }
             }
 			this->stb = stl;
 		}
@@ -676,6 +680,11 @@ Option ConfigOptionsGroup::get_option(const std::string& opt_key, int opt_index 
 	    wxGetApp().sidebar().get_searcher().add_key(opt_id, static_cast<Preset::Type>(this->config_type()), title, this->config_category());
 
 	Option option(*m_config->def()->get(opt_key), opt_id);
+    if (opt_key == "time_flush_interval") {
+        option.opt.min /= 60.;
+        option.opt.max /= 60.;
+        option.opt.set_default_value(new ConfigOptionFloat(option.opt.default_value->getFloat() / 60.));
+    }
 	if (is_process_variant_input(opt_key) ||
 		(this->config_type() == Preset::TYPE_FILAMENT && opt_index == -1 &&
 		 filament_options_with_variant.count(opt_key) != 0 && !is_filament_variant_selector(opt_key)))
@@ -685,6 +694,8 @@ Option ConfigOptionsGroup::get_option(const std::string& opt_key, int opt_index 
 
 void ConfigOptionsGroup::on_change_OG(const t_config_option_key& opt_id, const boost::any& value)
 {
+    if (m_on_before_change && m_on_before_change(opt_id, value))
+        return;
 	if (!m_opt_map.empty())
 	{
 		auto it = m_opt_map.find(opt_id);
@@ -973,7 +984,6 @@ void ConfigOptionsGroup::refresh_overhang_layout()
                         continue;
                     const auto& key = speed.get_options().front().opt_id;
                     Option option = get_option(key, nozzle.first);
-                    option.toggle_visible = key != "overhang_totally_speed" || classic;
                     option.opt.gui_type = ConfigOptionDef::GUIType::undefined;
                     line.append_option(option);
                 }
@@ -1046,12 +1056,8 @@ void ConfigOptionsGroup::update_overhang_visibility()
         any_enabled |= show;
         const std::string id = m_overhang_layout.empty() ? "overhang_1_4_speed" :
             "overhang_1_4_speed#" + std::to_string(nozzle.first);
-        if (Line* line = get_line(id)) {
+        if (Line* line = get_line(id))
             line->toggle_visible = show;
-            const std::string total_id = m_overhang_layout.empty() ? "overhang_totally_speed" :
-                "overhang_totally_speed#" + std::to_string(nozzle.first);
-            line->set_option_visible(total_id, classic);
-        }
     }
     for (const char* key : {"overhang_speed_classic", "slowdown_for_curled_perimeters",
                             "smooth_speed_discontinuity_area", "smooth_coefficient"}) {
@@ -1441,6 +1447,8 @@ boost::any ConfigOptionsGroup::get_config_value(const DynamicPrintConfig& config
 					cfg.opt_float(opt_key, idx) :
 						opt->type == coFloat ? cfg.opt_float(opt_key) :
 						cfg.option<ConfigOptionPercents>(opt_key)->get_at(idx);
+        if (opt_key == "time_flush_interval")
+            val /= 60.;
 		ret = double_to_string(val);
 		}
 		break;
@@ -1616,6 +1624,8 @@ boost::any ConfigOptionsGroup::get_config_value2(const DynamicPrintConfig& confi
             cfg.opt_float(opt_key, idx) :
             opt->type == coFloat ? cfg.opt_float(opt_key) :
             cfg.option<ConfigOptionPercents>(opt_key)->get_at(idx);
+        if (opt_key == "time_flush_interval")
+            val /= 60.;
         ret = val;
     }
                 break;
@@ -1731,7 +1741,12 @@ std::pair<OG_CustomCtrl*, bool*> ConfigOptionsGroup::get_custom_ctrl_with_blinki
 void ConfigOptionsGroup::change_opt_value(const t_config_option_key& opt_key, const boost::any& value, int opt_index /*= 0*/)
 
 {
-	Slic3r::GUI::change_opt_value(const_cast<DynamicPrintConfig&>(*m_config), opt_key, value, opt_index);
+    // Convert only at the UI boundary, including undo/reset. File values and
+    // time_flush_interval in custom G-code remain seconds for compatibility.
+    boost::any stored_value = value;
+    if (opt_key == "time_flush_interval")
+        stored_value = boost::any_cast<double>(value) * 60.;
+	Slic3r::GUI::change_opt_value(const_cast<DynamicPrintConfig&>(*m_config), opt_key, stored_value, opt_index);
 	if (m_modelconfig)
 		m_modelconfig->touch();
 }

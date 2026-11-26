@@ -287,6 +287,7 @@ static constexpr const char* TRANSFORM_ATTR = "transform";
 // BBS
 static constexpr const char* OFFSET_ATTR = "offset";
 static constexpr const char* PRINTABLE_ATTR = "printable";
+static constexpr const char* AUTO_DROP_ATTR = "auto_drop";
 static constexpr const char* INSTANCESCOUNT_ATTR = "instances_count";
 static constexpr const char* CUSTOM_SUPPORTS_ATTR = "paint_supports";
 static constexpr const char* CUSTOM_FUZZY_SKIN_ATTR  = "paint_fuzzy_skin";
@@ -304,7 +305,9 @@ static constexpr const char* LOCK_ATTR = "locked";
 static constexpr const char* BED_TYPE_ATTR = "bed_type";
 static constexpr const char* PRINT_SEQUENCE_ATTR = "print_sequence";
 static constexpr const char* FIRST_LAYER_PRINT_SEQUENCE_ATTR = "first_layer_print_sequence";
+static constexpr const char* FIRST_LAYER_SEQUENCE_CHOICE_ATTR = "first_layer_sequence_choice";
 static constexpr const char* OTHER_LAYERS_PRINT_SEQUENCE_ATTR = "other_layers_print_sequence";
+static constexpr const char* OTHER_LAYERS_SEQUENCE_CHOICE_ATTR = "other_layers_sequence_choice";
 static constexpr const char* OTHER_LAYERS_PRINT_SEQUENCE_NUMS_ATTR = "other_layers_print_sequence_nums";
 static constexpr const char* SPIRAL_VASE_MODE = "spiral_mode";
 static constexpr const char* GCODE_FILE_ATTR = "gcode_file";
@@ -1842,7 +1845,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool _handle_start_text_configuration(const char** attributes, unsigned int num_attributes);
         bool _handle_start_shape_configuration(const char **attributes, unsigned int num_attributes);
 
-        bool _create_object_instance(std::string const & path, int object_id, const Transform3d& transform, const bool printable, unsigned int recur_counter);
+        bool _create_object_instance(std::string const & path, int object_id, const Transform3d& transform, const bool printable, const bool auto_drop, unsigned int recur_counter);
 
         void _apply_transform(ModelInstance& instance, const Transform3d& transform);
 
@@ -2885,6 +2888,21 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 ++volume_idx;
             }
             ++object_idx;
+        }
+
+        // Object, modifier and layer-range overrides are read directly from XML,
+        // bypassing DynamicPrintConfig's composite legacy conversion.
+        auto migrate_skeleton_density = [](ModelConfig& local_config) {
+            if (!local_config.has("minimum_skeleton_infill_density"))
+                if (const auto* density = local_config.option("skeleton_infill_density"))
+                    local_config.set_key_value("minimum_skeleton_infill_density", density->clone());
+        };
+        for (ModelObject* object : model.objects) {
+            migrate_skeleton_density(object->config);
+            for (auto& range : object->layer_config_ranges)
+                migrate_skeleton_density(range.second);
+            for (ModelVolume* volume : object->volumes)
+                migrate_skeleton_density(volume->config);
         }
 
         if (m_migrate_legacy_role_filament_defaults) {
@@ -4745,9 +4763,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         int object_id = bbs_get_attribute_value_int(attributes, num_attributes, OBJECTID_ATTR);
         std::string path = bbs_get_attribute_value_string(attributes, num_attributes, PPATH_ATTR);
         Transform3d transform = bbs_get_transform_from_3mf_specs_string(bbs_get_attribute_value_string(attributes, num_attributes, TRANSFORM_ATTR));
-        int printable = bbs_get_attribute_value_bool(attributes, num_attributes, PRINTABLE_ATTR);
+        const bool printable = bbs_get_attribute_value_bool(attributes, num_attributes, PRINTABLE_ATTR);
+        const bool auto_drop = bbs_get_attribute_value_bool(attributes, num_attributes, AUTO_DROP_ATTR);
 
-        return !m_load_model || _create_object_instance(path, object_id, transform, printable, 1);
+        return !m_load_model || _create_object_instance(path, object_id, transform, printable, auto_drop, 1);
     }
 
     bool _BBS_3MF_Importer::_handle_end_item()
@@ -4991,7 +5010,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         return true;
     }
 
-    bool _BBS_3MF_Importer::_create_object_instance(std::string const & path, int object_id, const Transform3d& transform, const bool printable, unsigned int recur_counter)
+    bool _BBS_3MF_Importer::_create_object_instance(std::string const & path, int object_id, const Transform3d& transform, const bool printable, const bool auto_drop, unsigned int recur_counter)
     {
         static const unsigned int MAX_RECURSIONS = 10;
 
@@ -5034,6 +5053,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 return false;
             }
             instance->printable = printable;
+            instance->auto_drop = auto_drop;
 
             m_instances.emplace_back(instance, transform);
 
@@ -5066,6 +5086,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 return false;
             }
             instance->printable = printable;
+            instance->auto_drop = auto_drop;
 
             m_instances.emplace_back(instance, transform);
         }
@@ -5256,6 +5277,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 ConfigOptionEnum<PrintSequence>::from_string(value, print_sequence);
                 m_curr_plater->config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(print_sequence));
             }
+            else if (key == FIRST_LAYER_SEQUENCE_CHOICE_ATTR) {
+                LayerSeq sequence_choice = flsAuto;
+                ConfigOptionEnum<LayerSeq>::from_string(value, sequence_choice);
+                m_curr_plater->config.set_key_value("first_layer_sequence_choice", new ConfigOptionEnum<LayerSeq>(sequence_choice));
+            }
             else if (key == FIRST_LAYER_PRINT_SEQUENCE_ATTR) {
                 auto get_vector_from_string = [](const std::string &str) -> std::vector<int> {
                     std::stringstream stream(str);
@@ -5267,6 +5293,11 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     return results;
                 };
                 m_curr_plater->config.set_key_value("first_layer_print_sequence", new ConfigOptionInts(get_vector_from_string(value)));
+            }
+            else if (key == OTHER_LAYERS_SEQUENCE_CHOICE_ATTR) {
+                LayerSeq sequence_choice = flsAuto;
+                ConfigOptionEnum<LayerSeq>::from_string(value, sequence_choice);
+                m_curr_plater->config.set_key_value("other_layers_sequence_choice", new ConfigOptionEnum<LayerSeq>(sequence_choice));
             }
             else if (key == OTHER_LAYERS_PRINT_SEQUENCE_ATTR) {
                 auto get_vector_from_string = [](const std::string &str) -> std::vector<int> {
@@ -6626,12 +6657,14 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             unsigned int id;
             Transform3d transform;
             bool printable;
+            bool auto_drop;
 
-            BuildItem(std::string const & path, unsigned int id, const Transform3d& transform, const bool printable)
+            BuildItem(std::string const & path, unsigned int id, const Transform3d& transform, const bool printable, const bool auto_drop)
                 : path(path)
                 , id(id)
                 , transform(transform)
                 , printable(printable)
+                , auto_drop(auto_drop)
             {
             }
         };
@@ -8152,7 +8185,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     Transform3d t = instance->get_matrix();
                     // instance_id is just a 1 indexed index in build_items.
                     //assert(m_skip_static || curr_id == build_items.size() + 1);
-                    build_items.emplace_back("", object_it->second.object_id, t, instance->printable);
+                    build_items.emplace_back("", object_it->second.object_id, t, instance->printable, instance->auto_drop);
                     count++;
                 }
 
@@ -8583,7 +8616,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 stream << "\" " << PPATH_ATTR << "=\"" << xml_escape(item.path);
             stream << "\" " << TRANSFORM_ATTR << "=\"";
             add_transformation(stream, item.transform);
-            stream << "\" " << PRINTABLE_ATTR << "=\"" << item.printable << "\"/>\n";
+            stream << "\" " << PRINTABLE_ATTR << "=\"" << item.printable;
+            if (!item.auto_drop)
+                stream << "\" " << AUTO_DROP_ATTR << "=\"0";
+            stream << "\"/>\n";
         }
 
         stream << " </" << BUILD_TAG << ">\n";
@@ -9113,6 +9149,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 if (print_sequence_opt != nullptr && print_sequence_names.size() > print_sequence_opt->getInt())
                     stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << PRINT_SEQUENCE_ATTR << "\" " << VALUE_ATTR << "=\"" << print_sequence_names[print_sequence_opt->getInt()] << "\"/>\n";
 
+                ConfigOption* first_layer_sequence_choice_opt = plate_data->config.option("first_layer_sequence_choice");
+                if (first_layer_sequence_choice_opt != nullptr) {
+                    t_config_enum_names sequence_names = ConfigOptionEnum<LayerSeq>::get_enum_names();
+                    if (sequence_names.size() > first_layer_sequence_choice_opt->getInt())
+                        stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << FIRST_LAYER_SEQUENCE_CHOICE_ATTR << "\" " << VALUE_ATTR << "=\"" << sequence_names[first_layer_sequence_choice_opt->getInt()] << "\"/>\n";
+                }
+
                 ConfigOptionInts *first_layer_print_sequence_opt = plate_data->config.option<ConfigOptionInts>("first_layer_print_sequence");
                 if (first_layer_print_sequence_opt != nullptr) {
                     stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << FIRST_LAYER_PRINT_SEQUENCE_ATTR << "\" " << VALUE_ATTR << "=\"";
@@ -9125,6 +9168,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     stream << "\"/>\n";
                 }
 
+
+                ConfigOption* other_layers_sequence_choice_opt = plate_data->config.option("other_layers_sequence_choice");
+                if (other_layers_sequence_choice_opt != nullptr) {
+                    t_config_enum_names sequence_names = ConfigOptionEnum<LayerSeq>::get_enum_names();
+                    if (sequence_names.size() > other_layers_sequence_choice_opt->getInt())
+                        stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << OTHER_LAYERS_SEQUENCE_CHOICE_ATTR << "\" " << VALUE_ATTR << "=\"" << sequence_names[other_layers_sequence_choice_opt->getInt()] << "\"/>\n";
+                }
 
                 ConfigOptionInts *other_layers_print_sequence_opt = plate_data->config.option<ConfigOptionInts>("other_layers_print_sequence");
                 if (other_layers_print_sequence_opt != nullptr) {
