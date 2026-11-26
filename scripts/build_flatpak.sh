@@ -31,8 +31,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
 
-# Determine defaults from version.inc if not provided
-DEFAULT_VERSION=$(grep -E 'set\(CREALITYPRINT_VERSION\s+"' "${ROOT_DIR}/version.inc" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || echo "7.0.0.0")
+# Determine defaults from version.inc and git tag if not provided
+DEFAULT_VERSION=$(grep -E 'set\(CREALITYPRINT_VERSION\s+"' "${ROOT_DIR}/version.inc" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || echo "7.3.0.0")
+if git -C "${ROOT_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    TAG_NAME="$(git -C "${ROOT_DIR}" describe --tags --abbrev=0 2>/dev/null || true)"
+    if [[ -n "${TAG_NAME}" ]]; then
+        TAG_CLEAN="${TAG_NAME#v}"
+        DEFAULT_VERSION="${TAG_CLEAN}.0"
+    fi
+fi
 DEFAULT_APP_NAME=$(grep -E 'set\(SLIC3R_APP_NAME\s+"' "${ROOT_DIR}/version.inc" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || echo "CrealityPrint")
 DEFAULT_RTYPE=$(grep -E 'set\(PROJECT_VERSION_EXTRA\s+"' "${ROOT_DIR}/version.inc" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || echo "Beta")
 
@@ -130,6 +137,24 @@ text = re.sub(r"-DCREALITYPRINT_VERSION=[^ \\\n]+", f"-DCREALITYPRINT_VERSION={v
 text = re.sub(r"-DPROJECT_VERSION_EXTRA=[^ \\\n]+", f"-DPROJECT_VERSION_EXTRA={rtype}", text)
 path.write_text(text)
 PY
+
+# Update release version in AppStream metainfo
+METAINFO="flatpak/${APP_ID}.metainfo.xml"
+if [[ -f "${METAINFO}" ]]; then
+    python3 - "${METAINFO}" "${VERSION}" <<'PY'
+from datetime import date
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+version = sys.argv[2]
+today = date.today().isoformat()
+text = path.read_text()
+text = re.sub(r'<release version="[^"]*" date="[^"]*"', f'<release version="{version}" date="{today}"', text)
+path.write_text(text)
+PY
+fi
 
 echo "Building Flatpak using flatpak-builder (jobs: ${BUILD_JOBS})..."
 flatpak-builder \

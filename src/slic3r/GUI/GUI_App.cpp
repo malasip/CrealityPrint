@@ -4601,19 +4601,10 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
 #ifdef _MSW_DARK_MODE
 
 #ifndef __WINDOWS__
-    #if __linux__
-        if(!isRunningInFlatpak())
-        {
-            wxSystemAppearance app = wxSystemSettings::GetAppearance();
-            GUI::wxGetApp().app_config->set("dark_color_mode", app.IsDark() ? "1" : "0");
-            GUI::wxGetApp().app_config->save();
-        }
-    #else
-        wxSystemAppearance app = wxSystemSettings::GetAppearance();
-        GUI::wxGetApp().app_config->set("dark_color_mode", app.IsDark() ? "1" : "0");
-        GUI::wxGetApp().app_config->save();
-    #endif
-#endif // __APPLE__
+    wxSystemAppearance app = wxSystemSettings::GetAppearance();
+    GUI::wxGetApp().app_config->set("dark_color_mode", app.IsDark() ? "1" : "0");
+    GUI::wxGetApp().app_config->save();
+#endif // __WINDOWS__
 
 
     bool init_dark_color_mode = dark_mode();
@@ -5577,14 +5568,7 @@ bool GUI_App::dark_mode()
         // proper dark mode was first introduced.
         return wxPlatformInfo::Get().CheckOSVersion(10, 14) && mac_dark_mode();
     #elif __linux__
-        // return false;
-        if(isRunningInFlatpak())
-        {
-           const unsigned luma = get_colour_approx_luma(wxSystemSettings::GetColour(wxSYS_COLOUR_ACTIVECAPTION));
-           return luma < 128;
-        }else{
-            return wxSystemSettings::GetAppearance().IsDark();
-        }
+        return wxSystemSettings::GetAppearance().IsDark();
         
         // return wxGetApp().app_config->get("dark_color_mode") == "1" ? true : false;
     #else 

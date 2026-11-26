@@ -376,7 +376,8 @@ modules:
 
   - name: CrealityPrint 
     buildsystem: simple
-    env:
+    build-options:
+      env:
         CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     build-commands:
       - |
@@ -400,7 +401,7 @@ modules:
           -DSLIC3R_DESKTOP_INTEGRATION=OFF \
           -DCMAKE_BUILD_TYPE=Release \
           -DFLATPAK=ON \
-          -DCREALITYPRINT_VERSION=6.0.0 \
+          -DCREALITYPRINT_VERSION=7.3.0.0 \
           -DPROJECT_VERSION_EXTRA=Beta  \
           -DBBL_RELEASE_TO_PUBLIC=1 \
           -DCMAKE_PREFIX_PATH=/app \

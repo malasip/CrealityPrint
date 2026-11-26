@@ -13,7 +13,7 @@ endif ()
 set(_opencv_bundled_image_args "")
 set(_opencv_image_deps "")
 set(_opencv_build_jpeg ON)
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT FLATPAK)
     # Keep OpenCV's static image codecs on the dependency prefix. Otherwise its
     # exported target records host library paths and adds runtime dependencies.
     # Share JPEG with wxWidgets: OpenCV's bundled ABI 62 can otherwise override

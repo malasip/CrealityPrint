@@ -43,7 +43,7 @@
 	  <color type="primary" scheme_preference="light">#009688</color>
 	</branding>
     <releases>
-	    <release version="6.2.0" date="2025-06-30"> <url>https://github.com/CrealityOfficial/CrealityPrint/commit/5d2ac094fe3f37ce446a0ee1390a44e6b8649d46</url>
+	    <release version="7.3.0.0" date="2026-10-11">
         </release>
     </releases>
 </component>
