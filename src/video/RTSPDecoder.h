@@ -39,13 +39,17 @@ class RTSPDecoder  {
         RTSPDecoder();
         ~RTSPDecoder();
         void img2jpeg(AVFrame *pFrame);
+        void cleanupEncoder();
         std::string m_url;
         std::vector<unsigned char> m_frame_data;
         bool m_isStop = true;
         int m_width = 1920;
         int m_height = 1080;
         std::future<int> m_playFutrue;
-         std::mutex frame_mutex_;
+        std::mutex frame_mutex_;
+
+        AVCodecContext *m_encoderCtx = nullptr;
+        AVPacket *m_encoderPacket = nullptr;
 
         std::queue<std::vector<uint8_t>> frame_queue;        // 帧缓存队列
         const size_t                     MAX_QUEUE_SIZE = 3; // 缓存3帧（平衡内存与流畅度）

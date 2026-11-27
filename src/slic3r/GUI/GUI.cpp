@@ -635,7 +635,8 @@ void desktop_open_any_folder( const std::string path )
 
 std::string get_vertion_type()
 {
-    Semver semver(SLIC3R_VERSION);
+    auto semver_opt = Semver::parse(SLIC3R_VERSION);
+    Semver semver = semver_opt ? *semver_opt : Semver(0, 0, 0);
     std::string version = std::string(PROJECT_VERSION_EXTRA);
 	//bool is_alpha = false;
 	//bool is_beta
@@ -809,8 +810,9 @@ std::string user_feedback_website()
     website += "&software=CrealityPrint";
 
 	// std::string versionNum = CrealityPrint_VERSION;
-	Semver semver(SLIC3R_VERSION);
-	std::string versionNum = "&version=" + std::to_string(semver.maj()) + "." + std::to_string(semver.min()) + "." + std::to_string(semver.patch());
+	auto semver_opt2 = Semver::parse(SLIC3R_VERSION);
+	Semver semver2 = semver_opt2 ? *semver_opt2 : Semver(0, 0, 0);
+	std::string versionNum = "&version=" + std::to_string(semver2.maj()) + "." + std::to_string(semver2.min()) + "." + std::to_string(semver2.patch());
 
     website += versionNum;
 

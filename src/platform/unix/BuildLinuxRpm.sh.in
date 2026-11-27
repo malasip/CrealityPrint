@@ -110,7 +110,7 @@ SPEC_FILE="$RPM_TOPDIR/SPECS/@SLIC3R_APP_NAME@.spec"
 cat << EOF > "$SPEC_FILE"
 Name:           @SLIC3R_APP_NAME@
 Version:        @CREALITYPRINT_VERSION@
-Release:        1.%{?dist}
+Release:        1%{?dist}
 Summary:        @SLIC3R_APP_NAME@ 3D Slicing Application
 License:        AGPLv3
 URL:            https://www.creality.com

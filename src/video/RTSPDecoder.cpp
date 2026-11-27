@@ -9,7 +9,19 @@ RTSPDecoder::RTSPDecoder() {
     // Constructor implementation
 }
 RTSPDecoder::~RTSPDecoder() {
-    // Destructor implementation
+    stopPlay();
+    cleanupEncoder();
+}
+void RTSPDecoder::cleanupEncoder() {
+    std::lock_guard<std::mutex> guard(frame_mutex_);
+    if (m_encoderPacket) {
+        av_packet_free(&m_encoderPacket);
+        m_encoderPacket = nullptr;
+    }
+    if (m_encoderCtx) {
+        avcodec_free_context(&m_encoderCtx);
+        m_encoderCtx = nullptr;
+    }
 }
 void RTSPDecoder::startPlay(const std::string& strUrl) {
     if(strUrl == m_url && !m_isStop) {
@@ -139,6 +151,7 @@ void RTSPDecoder::startPlay(const std::string& strUrl) {
                 avcodec_free_context(&pCodecCtx);
                 avformat_close_input(&pFormatCtx);
                 avformat_network_deinit();
+                cleanupEncoder();
                 m_isStop = true;
                 return 0;
 
@@ -147,53 +160,62 @@ void RTSPDecoder::startPlay(const std::string& strUrl) {
     // This is a placeholder; actual implementation will depend on your RTSP library
 }
 void RTSPDecoder::img2jpeg(AVFrame *pFrame) {
+    if (!pFrame || pFrame->width <= 0 || pFrame->height <= 0)
+        return;
+
+    // Check if persistent encoder context needs (re)initialization
+    if (!m_encoderCtx || m_encoderCtx->width != pFrame->width || m_encoderCtx->height != pFrame->height) {
+        if (m_encoderPacket) {
+            av_packet_free(&m_encoderPacket);
+            m_encoderPacket = nullptr;
+        }
+        if (m_encoderCtx) {
+            avcodec_free_context(&m_encoderCtx);
+            m_encoderCtx = nullptr;
+        }
+
         const AVCodec *pCodec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
         if (!pCodec) {
-            std::cerr << "Could not find encoder" << std::endl;
-            return ;
+            std::cerr << "Could not find MJPEG encoder" << std::endl;
+            return;
         }
-        AVCodecContext *pCodecCtx = avcodec_alloc_context3(pCodec);
-        if (!pCodecCtx) {
-            std::cerr << "Could not allocate codec context" << std::endl;
-            return ;
+        m_encoderCtx = avcodec_alloc_context3(pCodec);
+        if (!m_encoderCtx) {
+            std::cerr << "Could not allocate MJPEG codec context" << std::endl;
+            return;
         }
-        pCodecCtx->pix_fmt = AV_PIX_FMT_YUVJ420P;
-        pCodecCtx->width = pFrame->width;
-        pCodecCtx->height = pFrame->height;
-        pCodecCtx->time_base = {1, 25};
-        if (avcodec_open2(pCodecCtx, pCodec, NULL) < 0) {
-            std::cerr << "Could not open codec" << std::endl;
-            avcodec_free_context(&pCodecCtx);
-            return ;
+        m_encoderCtx->pix_fmt = AV_PIX_FMT_YUVJ420P;
+        m_encoderCtx->width = pFrame->width;
+        m_encoderCtx->height = pFrame->height;
+        m_encoderCtx->time_base = {1, 30};
+        if (avcodec_open2(m_encoderCtx, pCodec, NULL) < 0) {
+            std::cerr << "Could not open MJPEG encoder codec" << std::endl;
+            avcodec_free_context(&m_encoderCtx);
+            m_encoderCtx = nullptr;
+            return;
         }
-        AVPacket *pPacket = av_packet_alloc();
-        if (!pPacket) {
-            std::cerr << "Could not allocate packet" << std::endl;
-            avcodec_free_context(&pCodecCtx);
-            return ;
+        m_encoderPacket = av_packet_alloc();
+        if (!m_encoderPacket) {
+            std::cerr << "Could not allocate packet for MJPEG encoder" << std::endl;
+            avcodec_free_context(&m_encoderCtx);
+            m_encoderCtx = nullptr;
+            return;
         }
-        if (avcodec_send_frame(pCodecCtx, pFrame) < 0) {
-            std::cerr << "Error sending frame to encoder" << std::endl;
-            av_packet_free(&pPacket);
-            avcodec_free_context(&pCodecCtx);
-            return ;
-        }
+    }
 
-       while (avcodec_receive_packet(pCodecCtx, pPacket) == 0) 
-       {
-            std::lock_guard<std::mutex> guard(frame_mutex_);
-            // 队列满时移除最旧的帧
-            if (frame_queue.size() >= MAX_QUEUE_SIZE) {
-                frame_queue.pop();
-            }
-            // 存入新帧
-            frame_queue.emplace(pPacket->data, pPacket->data + pPacket->size);
-            av_packet_unref(pPacket);
-       }
+    if (avcodec_send_frame(m_encoderCtx, pFrame) < 0) {
+        std::cerr << "Error sending frame to MJPEG encoder" << std::endl;
+        return;
+    }
 
-        av_packet_free(&pPacket);
-        avcodec_free_context(&pCodecCtx);
-        return ;
+    while (avcodec_receive_packet(m_encoderCtx, m_encoderPacket) == 0) {
+        std::lock_guard<std::mutex> guard(frame_mutex_);
+        if (frame_queue.size() >= MAX_QUEUE_SIZE) {
+            frame_queue.pop();
+        }
+        frame_queue.emplace(m_encoderPacket->data, m_encoderPacket->data + m_encoderPacket->size);
+        av_packet_unref(m_encoderPacket);
+    }
 }
 
 void RTSPDecoder::getFrameData(std::vector<unsigned char>& framedata)

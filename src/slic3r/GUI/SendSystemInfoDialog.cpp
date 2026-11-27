@@ -174,10 +174,13 @@ static bool should_dialog_be_shown()
     //std::string last_sent_version = wxGetApp().app_config->get("version_last");
     std::string last_sent_version = SLIC3R_VERSION;
 
-    Semver semver_current(SLIC3R_VERSION);
+    auto semver_current_opt = Semver::parse(SLIC3R_VERSION);
+    Semver semver_current = semver_current_opt ? *semver_current_opt : Semver(0, 0, 0);
     Semver semver_last_sent;
-    if (! last_sent_version.empty())
-        semver_last_sent = Semver(last_sent_version);
+    if (! last_sent_version.empty()) {
+        auto opt = Semver::parse(last_sent_version);
+        if (opt) semver_last_sent = *opt;
+    }
 
     // set whether to show in alpha builds, or only betas/rcs/finals:
     const bool show_in_alphas = true;

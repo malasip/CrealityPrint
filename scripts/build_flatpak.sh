@@ -9,7 +9,7 @@ Usage:
 
 Examples:
   scripts/build_flatpak.sh
-  scripts/build_flatpak.sh 7.0.0.0 CrealityPrint Beta
+  scripts/build_flatpak.sh 7.3.3 CrealityPrint Beta
 
 Environment overrides:
   BUILD_JOBS          Build parallelism. Default: all available cores
@@ -32,7 +32,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
 
 # Determine defaults from version.inc and git tag if not provided
-DEFAULT_VERSION=$(grep -E 'set\(CREALITYPRINT_VERSION\s+"' "${ROOT_DIR}/version.inc" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || echo "7.3.0.0")
+DEFAULT_VERSION=$(grep -E 'set\(CREALITYPRINT_VERSION\s+"' "${ROOT_DIR}/version.inc" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || echo "7.3.3.0")
 if git -C "${ROOT_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     TAG_NAME="$(git -C "${ROOT_DIR}" describe --tags --abbrev=0 2>/dev/null || true)"
     if [[ -n "${TAG_NAME}" ]]; then

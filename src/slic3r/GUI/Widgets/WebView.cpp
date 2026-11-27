@@ -37,6 +37,9 @@ typedef enum {
 extern "C" {
 WEBKIT_API WebKitSettings *webkit_web_view_get_settings(WebKitWebView *web_view);
 WEBKIT_API void webkit_settings_set_hardware_acceleration_policy(WebKitSettings *settings, WebKitHardwareAccelerationPolicy policy);
+WEBKIT_API void webkit_settings_set_enable_webrtc(WebKitSettings *settings, gboolean enabled);
+WEBKIT_API void webkit_settings_set_enable_media_stream(WebKitSettings *settings, gboolean enabled);
+WEBKIT_API void webkit_settings_set_enable_mediasource(WebKitSettings *settings, gboolean enabled);
 WEBKIT_API guint webkit_get_major_version(void);
 WEBKIT_API guint webkit_get_minor_version(void);
 WEBKIT_API guint webkit_get_micro_version(void);
@@ -800,6 +803,11 @@ bool WebView::ConfigureHardwareAccelerationForMjpeg(wxWebView *webView)
         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": WebKit settings are unavailable";
         return false;
     }
+
+    // Enable WebRTC and media features so Linux WebView can use native WebRTC streaming
+    webkit_settings_set_enable_webrtc(settings, TRUE);
+    webkit_settings_set_enable_media_stream(settings, TRUE);
+    webkit_settings_set_enable_mediasource(settings, TRUE);
 
     webkit_settings_set_hardware_acceleration_policy(settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": WebKitGTK " << major << "." << minor << "." << micro

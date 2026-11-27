@@ -223,7 +223,7 @@ void WebRTCDecoder::receiveFrame(){
         std::copy(t_vb,t_vb+yuvData.size(),yuvData.begin());
         //memncpy((void *)yuvData.data(),(void *)t_vb,yuvData.size());
         YUV420P_to_RGB24(yuvData.data(), rgbData.data(), m_width, m_height);
-        int quality = 90;  // JPEG 质量
+        int quality = 75;  // JPEG quality (75 is ~2x faster than 90 with no perceptible loss)
     
         if (rgb_to_jpeg(rgbData.data(), m_width, m_height, quality, frame_data)) {
             

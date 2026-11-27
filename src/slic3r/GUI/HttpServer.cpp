@@ -204,7 +204,7 @@ void session::read_next_line()
                             {
                                 if(!this->m_video_timer)
                                 {
-                                    this->m_video_timer = new boost::asio::deadline_timer(server.io_service, boost::posix_time::milliseconds(100));
+                                    this->m_video_timer = new boost::asio::deadline_timer(server.io_service, boost::posix_time::milliseconds(33));
                                 }
                                 std::cout << "start send!\r\n";
                                 this->sendFrame(e,socket,isRtsp);
@@ -257,7 +257,7 @@ void session::sendFrame(const boost::system::error_code &ec,boost::asio::ip::tcp
         if(copy_frame.size()==0)
         {
             this->m_video_timer->cancel();
-            this->m_video_timer->expires_at(this->m_video_timer->expires_at()+boost::posix_time::milliseconds(150));
+            this->m_video_timer->expires_at(this->m_video_timer->expires_at()+boost::posix_time::milliseconds(33));
             this->m_video_timer->async_wait([this, ec, &socket ,is_rtsp](const auto& error) {
                     if (!error) {
                         //std::cout << "start send frame!\r\n";
@@ -289,7 +289,7 @@ void session::sendFrame(const boost::system::error_code &ec,boost::asio::ip::tcp
                 //std::this_thread::sleep_for(std::chrono::milliseconds(80));
                 //this->sendFrame(ec,socket);
                 this->m_video_timer->cancel();
-                this->m_video_timer->expires_at(this->m_video_timer->expires_at()+boost::posix_time::milliseconds(150));
+                this->m_video_timer->expires_at(this->m_video_timer->expires_at()+boost::posix_time::milliseconds(33));
                 this->m_video_timer->async_wait([this, ec, &socket, is_rtsp](const auto& error) {
                     if (!error) {
                         //std::cout << "start send frame!\r\n";
