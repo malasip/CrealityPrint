@@ -2600,12 +2600,8 @@ bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *prese
 
         custom_config->set_key_value("filament_colour", wxGetApp().preset_bundle->project_config.option("filament_colour"));
         const std::string profile_name = page_custom->profile_name();
-        try {
-            auto semver_opt = Semver::parse(SLIC3R_VERSION);
-            Semver semver = semver_opt ? *semver_opt : Semver(0, 0, 0);
-        } catch (const char* msg) {
-            BOOST_LOG_TRIVIAL(info) << boost::format("RUh roh, the version string is invalid: %1%") % msg;
-        }
+        auto semver_opt = Semver::parse(SLIC3R_VERSION);
+        Semver semver = semver_opt ? *semver_opt : Semver(0, 0, 0);
         preset_bundle->load_config_from_wizard(profile_name, *custom_config, semver, true);
 
         wxGetApp().plater()->sidebar().update_presets(Slic3r::Preset::Type::TYPE_PRINTER);

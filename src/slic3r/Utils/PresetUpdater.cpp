@@ -569,9 +569,14 @@ void PresetUpdater::priv::sync_resources(std::string http_url, std::map<std::str
             BOOST_LOG_TRIVIAL(info) << "[CrealityPrint Updater]Vendor " << resource_name << " can not get setting versions online";
             continue;
         }
-        Semver online_version = resource_update->second.version;
-        // Semver current_version = get_version_from_json(vendor_root_config.string());
-        Semver current_version = current_version_str.empty()?resource.version:current_version_str;
+        auto online_ver_opt  = Semver::parse(resource_update->second.version);
+        auto current_ver_opt = Semver::parse(current_version_str.empty() ? resource.version : current_version_str);
+        if (!online_ver_opt || !current_ver_opt) {
+            BOOST_LOG_TRIVIAL(warning) << "[CrealityPrint Updater]: invalid version string for resource " << resource_name;
+            continue;
+        }
+        Semver online_version  = *online_ver_opt;
+        Semver current_version = *current_ver_opt;
         bool version_match = ((online_version.maj() == current_version.maj()) && (online_version.min() == current_version.min()));
         if (version_match && check_patch) {
             int online_cc_patch = online_version.patch()/100;
@@ -1232,7 +1237,11 @@ Updates PresetUpdater::priv::get_printer_config_updates(bool update) const
     }
     Updates updates;
     Version version;
-    version.config_version = resc_version;
+    if (auto ver_opt = Semver::parse(resc_version)) {
+        version.config_version = *ver_opt;
+    } else {
+        version.config_version = Semver::zero();
+    }
     std::string change_log;
     if (update) {
         std::string changelog_file = (resc_folder / "printer.json").string();
